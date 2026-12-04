@@ -118,7 +118,7 @@ async function startServer() {
   // Auth: Register
   app.post('/api/auth/register', (req, res) => {
     try {
-      const { email, name, password } = req.body ?? {};
+      const { email, name, phone, password } = req.body ?? {};
       if (!email || typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
         res.status(400).json({ error: '올바른 이메일 주소를 입력해 주세요.' });
         return;
@@ -127,12 +127,17 @@ async function startServer() {
         res.status(400).json({ error: '이름(닉네임)은 2자 이상 입력해 주세요.' });
         return;
       }
+      const phoneDigits = typeof phone === 'string' ? phone.replace(/[^0-9]/g, '') : '';
+      if (phoneDigits.length < 9 || phoneDigits.length > 12) {
+        res.status(400).json({ error: '올바른 전화번호(예: 010-1234-5678)를 입력해 주세요.' });
+        return;
+      }
       if (!password || typeof password !== 'string' || password.length < 6) {
         res.status(400).json({ error: '비밀번호는 6자 이상 입력해 주세요.' });
         return;
       }
 
-      const user = createUser(email, name, password);
+      const user = createUser(email, name, phone, password);
       const token = createSession(user.id);
       setSessionCookie(res, token);
       res.status(201).json({ user, orders: [] });
@@ -224,6 +229,7 @@ async function startServer() {
       currency: order.currency,
       customerName: user.name,
       customerEmail: user.email,
+      customerMobilePhone: user.phone ? user.phone.replace(/[^0-9]/g, '') : undefined,
       customerKey: `lec_user_${user.id}`,
       tossClientKey: isTossConfigured ? TOSS_CLIENT_KEY : null,
       mode: isTossConfigured ? 'test' : 'mock',

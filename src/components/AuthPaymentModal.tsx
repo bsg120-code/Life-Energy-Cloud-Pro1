@@ -4,6 +4,7 @@ export interface AuthUser {
   id: number;
   email: string;
   name: string;
+  phone: string | null;
   membership_status: 'pending' | 'active';
   plan_id: string | null;
   paid_at: string | null;
@@ -64,6 +65,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
   const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [plans, setPlans] = useState<PlanItem[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<PlanItem['id']>('signup');
@@ -96,7 +98,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     try {
       const endpoint = authTab === 'register' ? '/api/auth/register' : '/api/auth/login';
       const body =
-        authTab === 'register' ? { email, name, password } : { email, password };
+        authTab === 'register' ? { email, name, phone, password } : { email, password };
       const resp = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -159,6 +161,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
           failUrl: `${window.location.origin}/?paymentStatus=fail`,
           customerEmail: data.customerEmail,
           customerName: data.customerName,
+          ...(data.customerMobilePhone ? { customerMobilePhone: data.customerMobilePhone } : {}),
           card: {
             useEscrow: false,
             flowMode: 'DEFAULT',
@@ -280,19 +283,34 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
             </div>
 
             {authTab === 'register' && (
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                  이름 (닉네임)
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="홍길동"
-                  className="w-full rounded-xl bg-black/50 border border-white/15 px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                />
-              </div>
+              <>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    이름 (닉네임)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="홍길동"
+                    className="w-full rounded-xl bg-black/50 border border-white/15 px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    전화번호
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder="010-1234-5678"
+                    className="w-full rounded-xl bg-black/50 border border-white/15 px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                  />
+                </div>
+              </>
             )}
 
             <div>
@@ -353,7 +371,10 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                     {user.membership_status === 'active' ? '✅ 정회원 활성화' : '⏳ 가입비 결제 대기'}
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-400 truncate mt-0.5">{user.email}</div>
+                <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                  {user.email}
+                  {user.phone ? ` • ${user.phone}` : ''}
+                </div>
               </div>
               <button
                 type="button"

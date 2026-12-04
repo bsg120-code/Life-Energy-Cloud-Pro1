@@ -7,6 +7,7 @@ export interface DbUser {
   id: number;
   email: string;
   name: string;
+  phone: string | null;
   membership_status: 'pending' | 'active';
   plan_id: string | null;
   paid_at: string | null;
@@ -40,6 +41,7 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     email TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
+    phone TEXT,
     password_hash TEXT NOT NULL,
     membership_status TEXT NOT NULL DEFAULT 'pending',
     plan_id TEXT,
@@ -72,6 +74,13 @@ db.exec(`
   );
 `);
 
+// Safe migration if users table existed before phone column was added
+try {
+  db.exec(`ALTER TABLE users ADD COLUMN phone TEXT;`);
+} catch {
+  // column already exists
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -87,15 +96,16 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
-export function createUser(email: string, name: string, password: string): DbUser {
+export function createUser(email: string, name: string, phone: string, password: string): DbUser {
   const normalizedEmail = email.trim().toLowerCase();
+  const normalizedPhone = phone.trim();
   const passwordHash = hashPassword(password);
   const now = new Date().toISOString();
   const stmt = db.prepare(`
-    INSERT INTO users (email, name, password_hash, membership_status, created_at)
-    VALUES (?, ?, ?, 'pending', ?)
+    INSERT INTO users (email, name, phone, password_hash, membership_status, created_at)
+    VALUES (?, ?, ?, ?, 'pending', ?)
   `);
-  const result = stmt.run(normalizedEmail, name.trim(), passwordHash, now);
+  const result = stmt.run(normalizedEmail, name.trim(), normalizedPhone, passwordHash, now);
   return getUserById(Number(result.lastInsertRowid))!;
 }
 
@@ -103,7 +113,7 @@ export function authenticateUser(email: string, password: string): DbUser | null
   const normalizedEmail = email.trim().toLowerCase();
   const row = db
     .prepare(
-      `SELECT id, email, name, password_hash, membership_status, plan_id, paid_at, created_at
+      `SELECT id, email, name, phone, password_hash, membership_status, plan_id, paid_at, created_at
        FROM users WHERE email = ?`
     )
     .get(normalizedEmail) as (DbUser & { password_hash: string }) | undefined;
@@ -116,6 +126,7 @@ export function authenticateUser(email: string, password: string): DbUser | null
     id: row.id,
     email: row.email,
     name: row.name,
+    phone: row.phone ?? null,
     membership_status: row.membership_status,
     plan_id: row.plan_id,
     paid_at: row.paid_at,
@@ -126,7 +137,7 @@ export function authenticateUser(email: string, password: string): DbUser | null
 export function getUserById(id: number): DbUser | null {
   const row = db
     .prepare(
-      `SELECT id, email, name, membership_status, plan_id, paid_at, created_at
+      `SELECT id, email, name, phone, membership_status, plan_id, paid_at, created_at
        FROM users WHERE id = ?`
     )
     .get(id) as DbUser | undefined;
@@ -147,7 +158,7 @@ export function getUserBySessionToken(token: string | undefined): DbUser | null 
   if (!token) return null;
   const row = db
     .prepare(
-      `SELECT u.id, u.email, u.name, u.membership_status, u.plan_id, u.paid_at, u.created_at, s.expires_at
+      `SELECT u.id, u.email, u.name, u.phone, u.membership_status, u.plan_id, u.paid_at, u.created_at, s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token = ?`
@@ -164,6 +175,7 @@ export function getUserBySessionToken(token: string | undefined): DbUser | null 
     id: row.id,
     email: row.email,
     name: row.name,
+    phone: row.phone ?? null,
     membership_status: row.membership_status,
     plan_id: row.plan_id,
     paid_at: row.paid_at,
