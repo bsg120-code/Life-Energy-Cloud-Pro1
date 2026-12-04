@@ -5,9 +5,17 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { PRICING_PLANS, PRICING_PLAN_LIST, PlanId } from './lib/plans.ts';
+import {
+  AccountType,
+  OVERAGE_RATE_KRW_PER_MIN,
+  PRICING_PLANS,
+  PRICING_PLAN_LIST,
+  PlanId,
+  TIME_TOPUP_PACKS,
+} from './lib/plans.ts';
 import {
   authenticateUser,
+  consumeUsageSeconds,
   createOrder,
   createSession,
   createUser,
@@ -17,6 +25,7 @@ import {
   getUserById,
   getUserBySessionToken,
   markOrderPaid,
+  updateUserAccountType,
 } from './lib/db.ts';
 
 dotenv.config();
@@ -106,10 +115,12 @@ async function startServer() {
     });
   });
 
-  // Pricing plans (server is the single source of truth for KRW amounts)
+  // Pricing plans (server is the single source of truth for KRW amounts & tokens)
   app.get('/api/plans', (_req, res) => {
     res.json({
       plans: PRICING_PLAN_LIST,
+      topupPacks: TIME_TOPUP_PACKS,
+      overageRates: OVERAGE_RATE_KRW_PER_MIN,
       tossClientKey: isTossConfigured ? TOSS_CLIENT_KEY : null,
       mode: isTossConfigured ? 'test' : 'mock',
     });
@@ -118,7 +129,7 @@ async function startServer() {
   // Auth: Register
   app.post('/api/auth/register', (req, res) => {
     try {
-      const { email, name, phone, password } = req.body ?? {};
+      const { email, name, phone, password, accountType } = req.body ?? {};
       if (!email || typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
         res.status(400).json({ error: '올바른 이메일 주소를 입력해 주세요.' });
         return;
@@ -137,7 +148,8 @@ async function startServer() {
         return;
       }
 
-      const user = createUser(email, name, phone, password);
+      const normalizedType: AccountType = accountType === 'enterprise' ? 'enterprise' : 'personal';
+      const user = createUser(email, name, phone, password, normalizedType);
       const token = createSession(user.id);
       setSessionCookie(res, token);
       res.status(201).json({ user, orders: [] });
@@ -197,7 +209,44 @@ async function startServer() {
     res.json({ user, orders });
   });
 
-  // Payments: Prepare order (server determines price in KRW)
+  // Auth: Switch personal / enterprise account type
+  app.post('/api/auth/account-type', (req, res) => {
+    const cookies = parseCookies(req);
+    const user = getUserBySessionToken(cookies[SESSION_COOKIE]);
+    if (!user) {
+      res.status(401).json({ error: '로그인이 필요합니다.' });
+      return;
+    }
+    const accountType: AccountType = req.body?.accountType === 'enterprise' ? 'enterprise' : 'personal';
+    const updated = updateUserAccountType(user.id, accountType);
+    res.json({ user: updated });
+  });
+
+  // Usage: Consume tokens based on active usage seconds (1 token = 60s)
+  app.post('/api/usage/consume', (req, res) => {
+    const cookies = parseCookies(req);
+    const user = getUserBySessionToken(cookies[SESSION_COOKIE]);
+    if (!user) {
+      res.status(401).json({ error: '로그인이 필요합니다.' });
+      return;
+    }
+    const seconds = Number(req.body?.seconds ?? 0);
+    if (!Number.isFinite(seconds) || seconds < 0) {
+      res.status(400).json({ error: '유효하지 않은 사용 시간입니다.' });
+      return;
+    }
+    const updated = consumeUsageSeconds(user.id, seconds);
+    const rate = OVERAGE_RATE_KRW_PER_MIN[updated.account_type];
+    const overageMinutes = Math.ceil((updated.overage_seconds ?? 0) / 60);
+    const overageAmountKrw = overageMinutes > 0 ? Math.max(1000, overageMinutes * rate) : 0;
+    res.json({
+      user: updated,
+      tokensExhausted: updated.token_balance <= 0,
+      overageAmountKrw,
+    });
+  });
+
+  // Payments: Prepare order (server determines price in KRW and tokens)
   app.post('/api/payments/prepare', (req, res) => {
     const cookies = parseCookies(req);
     const user = getUserBySessionToken(cookies[SESSION_COOKIE]);
@@ -207,30 +256,66 @@ async function startServer() {
     }
 
     const planId = String(req.body?.planId || '') as PlanId;
-    const plan = PRICING_PLANS[planId];
-    if (!plan) {
-      res.status(400).json({ error: '유효하지 않은 요금제입니다.' });
-      return;
+    const requestedType: AccountType =
+      req.body?.accountType === 'enterprise' || req.body?.accountType === 'personal'
+        ? req.body.accountType
+        : user.account_type;
+
+    const effectiveUser =
+      requestedType !== user.account_type ? updateUserAccountType(user.id, requestedType) : user;
+
+    let orderName = '';
+    let amount = 0;
+    let tokensGranted = 0;
+
+    if (planId === 'overage_settlement') {
+      const overageMins = Math.max(1, Math.ceil((effectiveUser.overage_seconds ?? 0) / 60));
+      const rate = OVERAGE_RATE_KRW_PER_MIN[effectiveUser.account_type];
+      amount = Math.max(1000, overageMins * rate);
+      orderName = `초과 사용시간 정산 (${overageMins}분 · ${
+        effectiveUser.account_type === 'enterprise' ? '기업용' : '개인용'
+      })`;
+      tokensGranted = 0;
+    } else {
+      const topup = TIME_TOPUP_PACKS.find((p) => p.id === planId);
+      if (topup) {
+        amount = topup.priceKrw[effectiveUser.account_type];
+        orderName = `${topup.name} (${
+          effectiveUser.account_type === 'enterprise' ? '기업용' : '개인용'
+        })`;
+        tokensGranted = topup.tokens;
+      } else {
+        const plan = PRICING_PLANS[planId as keyof typeof PRICING_PLANS];
+        if (!plan) {
+          res.status(400).json({ error: '유효하지 않은 요금제입니다.' });
+          return;
+        }
+        amount = plan.priceKrw;
+        orderName = plan.name;
+        tokensGranted = plan.tokens;
+      }
     }
 
     const orderId = `LEC_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const order = createOrder({
       orderId,
-      userId: user.id,
-      planId: plan.id,
-      orderName: plan.name,
-      amount: plan.priceKrw,
+      userId: effectiveUser.id,
+      planId,
+      orderName,
+      amount,
+      tokensGranted,
     });
 
     res.json({
       orderId: order.order_id,
       orderName: order.order_name,
       amount: order.amount,
+      tokensGranted: order.tokens_granted,
       currency: order.currency,
-      customerName: user.name,
-      customerEmail: user.email,
-      customerMobilePhone: user.phone ? user.phone.replace(/[^0-9]/g, '') : undefined,
-      customerKey: `lec_user_${user.id}`,
+      customerName: effectiveUser.name,
+      customerEmail: effectiveUser.email,
+      customerMobilePhone: effectiveUser.phone ? effectiveUser.phone.replace(/[^0-9]/g, '') : undefined,
+      customerKey: `lec_user_${effectiveUser.id}`,
       tossClientKey: isTossConfigured ? TOSS_CLIENT_KEY : null,
       mode: isTossConfigured ? 'test' : 'mock',
     });

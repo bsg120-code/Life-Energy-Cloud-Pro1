@@ -317,8 +317,46 @@ export default function App() {
     };
   }, [Boolean(activeSource), applyDeltaSeconds]);
 
+  // Consume tokens (1 token = 60s) from server while timer is active for signed-in active members
+  useEffect(() => {
+    if (!activeSource || authUser?.membership_status !== 'active') return;
+
+    const timerId = window.setInterval(() => {
+      fetch('/api/usage/consume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seconds: 15 }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !data.user) return;
+          setAuthUser(data.user);
+          if (data.tokensExhausted) {
+            setSources((prev) => prev.map((s) => ({ ...s, active: false })));
+            showToast(
+              '🪙 보유 토큰이 모두 소진되었습니다. 사용시간에 따른 추가 결제를 진행해 주세요!',
+              'warning'
+            );
+            setShowAuthPayment(true);
+          }
+        })
+        .catch(() => {});
+    }, 15000);
+
+    return () => window.clearInterval(timerId);
+  }, [Boolean(activeSource), authUser?.id, authUser?.membership_status, showToast]);
+
   const consumeTrialOrRequireMembership = useCallback((): boolean => {
     if (authUser?.membership_status === 'active') {
+      if ((authUser.token_balance ?? 0) <= 0) {
+        sounds.playTap();
+        showToast(
+          '🪙 보유 토큰이 모두 소진되었습니다. 사용시간에 따른 추가 결제를 진행해 주세요!',
+          'warning'
+        );
+        setShowAuthPayment(true);
+        return false;
+      }
       return true;
     }
     if (trialCount >= TRIAL_LIMIT) {
@@ -642,7 +680,11 @@ export default function App() {
           >
             <span>
               {authUser
-                ? `💳 ${authUser.name} (${authUser.membership_status === 'active' ? '정회원' : '결제대기'})`
+                ? `💳 ${authUser.name} • ${
+                    authUser.membership_status === 'active'
+                      ? `🪙 ${authUser.token_balance.toLocaleString('ko-KR')}토큰`
+                      : '결제대기'
+                  }`
                 : '💳 회원가입 · 원화결제'}
             </span>
           </button>

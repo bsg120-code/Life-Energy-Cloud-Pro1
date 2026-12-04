@@ -1,12 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+
+export type AccountType = 'personal' | 'enterprise';
 
 export interface AuthUser {
   id: number;
   email: string;
   name: string;
   phone: string | null;
+  account_type: AccountType;
   membership_status: 'pending' | 'active';
   plan_id: string | null;
+  token_balance: number;
+  overage_seconds: number;
+  total_used_seconds: number;
   paid_at: string | null;
   created_at: string;
 }
@@ -16,6 +22,7 @@ export interface OrderRecord {
   plan_id: string;
   order_name: string;
   amount: number;
+  tokens_granted: number;
   currency: string;
   status: 'READY' | 'PAID' | 'FAILED';
   method: string | null;
@@ -25,14 +32,24 @@ export interface OrderRecord {
 }
 
 export interface PlanItem {
-  id: 'signup' | 'pro_monthly' | 'master_annual';
+  id: string;
+  category: AccountType;
   name: string;
   badge: string;
   priceKrw: number;
+  tokens: number;
   billingLabel: string;
   summary: string;
   features: string[];
   recommended?: boolean;
+}
+
+export interface TopupPackItem {
+  id: string;
+  name: string;
+  minutes: number;
+  tokens: number;
+  priceKrw: Record<AccountType, number>;
 }
 
 declare global {
@@ -63,12 +80,19 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
   onShowToast,
 }) => {
   const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
+  const [accountType, setAccountType] = useState<AccountType>('personal');
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+
   const [plans, setPlans] = useState<PlanItem[]>([]);
-  const [selectedPlanId, setSelectedPlanId] = useState<PlanItem['id']>('signup');
+  const [topupPacks, setTopupPacks] = useState<TopupPackItem[]>([]);
+  const [overageRates, setOverageRates] = useState<Record<AccountType, number>>({
+    personal: 100,
+    enterprise: 80,
+  });
+  const [selectedPlanId, setSelectedPlanId] = useState<string>('personal_basic');
   const [tossMode, setTossMode] = useState<'test' | 'mock'>('mock');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -76,7 +100,14 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     orderId: string;
     orderName: string;
     amount: number;
+    tokensGranted: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (user?.account_type) {
+      setAccountType(user.account_type);
+    }
+  }, [user?.account_type]);
 
   useEffect(() => {
     if (!open) return;
@@ -84,12 +115,65 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       .then((r) => r.json())
       .then((data) => {
         if (Array.isArray(data.plans)) setPlans(data.plans);
+        if (Array.isArray(data.topupPacks)) setTopupPacks(data.topupPacks);
+        if (data.overageRates) setOverageRates(data.overageRates);
         if (data.mode === 'test' || data.mode === 'mock') setTossMode(data.mode);
       })
       .catch(() => {});
   }, [open]);
 
+  const filteredPlans = useMemo(
+    () => plans.filter((p) => p.category === accountType),
+    [plans, accountType]
+  );
+
+  // Keep selectedPlanId valid when switching personal <-> enterprise
+  useEffect(() => {
+    const isPlanInCategory = filteredPlans.some((p) => p.id === selectedPlanId);
+    const isTopup =
+      selectedPlanId === 'overage_settlement' ||
+      topupPacks.some((t) => t.id === selectedPlanId);
+    if (!isPlanInCategory && !isTopup && filteredPlans.length > 0) {
+      const rec = filteredPlans.find((p) => p.recommended) || filteredPlans[0];
+      setSelectedPlanId(rec.id);
+    }
+  }, [accountType, filteredPlans, topupPacks, selectedPlanId]);
+
   if (!open) return null;
+
+  const overageMinutes = user ? Math.ceil((user.overage_seconds ?? 0) / 60) : 0;
+  const overageRate = overageRates[accountType] ?? 100;
+  const overageAmountKrw =
+    overageMinutes > 0 ? Math.max(1000, overageMinutes * overageRate) : 0;
+
+  const selectedButtonPrice = (() => {
+    if (selectedPlanId === 'overage_settlement') {
+      return Math.max(1000, overageMinutes * overageRate);
+    }
+    const topup = topupPacks.find((t) => t.id === selectedPlanId);
+    if (topup) return topup.priceKrw[accountType];
+    const plan = plans.find((p) => p.id === selectedPlanId);
+    return plan ? plan.priceKrw : accountType === 'enterprise' ? 99000 : 10000;
+  })();
+
+  const handleSwitchAccountType = async (nextType: AccountType) => {
+    setAccountType(nextType);
+    if (user) {
+      try {
+        const resp = await fetch('/api/auth/account-type', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountType: nextType }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.user) onAuthSuccess(data.user, orders);
+        }
+      } catch {
+        // ignore network error
+      }
+    }
+  };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,7 +182,9 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     try {
       const endpoint = authTab === 'register' ? '/api/auth/register' : '/api/auth/login';
       const body =
-        authTab === 'register' ? { email, name, phone, password } : { email, password };
+        authTab === 'register'
+          ? { email, name, phone, password, accountType }
+          : { email, password };
       const resp = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -112,7 +198,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       onAuthSuccess(data.user, data.orders || []);
       onShowToast(
         authTab === 'register'
-          ? '회원가입 완료! 이제 가입비(1만원) 또는 요금제를 결제해 주세요.'
+          ? '회원가입 완료! 요금제를 선택해 토큰을 충전해 주세요.'
           : `${data.user.name}님, 로그인되었습니다.`,
         'success'
       );
@@ -131,14 +217,15 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     onShowToast('로그아웃되었습니다.', 'info');
   };
 
-  const handleStartPayment = async () => {
+  const handleStartPayment = async (overridePlanId?: string) => {
+    const targetPlanId = overridePlanId || selectedPlanId;
     setErrorMsg(null);
     setLoading(true);
     try {
       const resp = await fetch('/api/payments/prepare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ planId: selectedPlanId }),
+        body: JSON.stringify({ planId: targetPlanId, accountType }),
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -170,11 +257,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
           },
         });
       } else {
-        // Test key not configured yet -> open built-in mock KRW checkout dialog
         setMockOrder({
           orderId: data.orderId,
           orderName: data.orderName,
           amount: data.amount,
+          tokensGranted: data.tokensGranted ?? 0,
         });
       }
     } catch (err: unknown) {
@@ -206,7 +293,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       onAuthSuccess(data.user, data.orders || []);
       setMockOrder(null);
       onShowToast(
-        `${mockOrder.amount.toLocaleString('ko-KR')}원 원화 결제가 완료되어 정회원으로 활성화되었습니다!`,
+        `${mockOrder.amount.toLocaleString('ko-KR')}원 결제 완료! (${
+          mockOrder.tokensGranted > 0
+            ? `+${mockOrder.tokensGranted.toLocaleString('ko-KR')} 토큰 지급`
+            : '초과 사용시간 정산 완료'
+        })`,
         'success'
       );
     } catch {
@@ -224,12 +315,12 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
           <div>
             <h2 className="text-base sm:text-lg font-extrabold text-white flex items-center gap-2">
               <span>💳</span>
-              <span>회원가입 & 토스페이먼츠 원화 결제</span>
+              <span>개인·기업 토큰 결제 & 회원가입</span>
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
               {tossMode === 'test'
-                ? '토스페이먼츠 테스트 모드 (실제 청구 없음)'
-                : '모의 테스트 결제 모드 (.env에 test_ck_ / test_sk_ 설정 시 실제 토스창 연동)'}
+                ? '토스페이먼츠 테스트 모드 • 1분 = 1토큰 차감, 소진 시 사용시간 추가 결제'
+                : '모의 테스트 결제 모드 • 1분 = 1토큰 차감, 소진 시 사용시간 추가 결제'}
             </p>
           </div>
           <button
@@ -248,6 +339,35 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
           </div>
         )}
 
+        {/* Personal vs Enterprise Selector */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-bold text-slate-300">결제 구분 설정 (개인용 / 기업용)</div>
+          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-black/45 border border-white/10">
+            <button
+              type="button"
+              onClick={() => void handleSwitchAccountType('personal')}
+              className={`py-2 px-3 rounded-lg text-xs font-bold transition cursor-pointer ${
+                accountType === 'personal'
+                  ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/50'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              👤 개인용 (1만원~ · 분당 100원)
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSwitchAccountType('enterprise')}
+              className={`py-2 px-3 rounded-lg text-xs font-bold transition cursor-pointer ${
+                accountType === 'enterprise'
+                  ? 'bg-violet-500/25 text-violet-200 border border-violet-400/50'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              🏢 기업용 (9.9만원~ · 분당 80원)
+            </button>
+          </div>
+        </div>
+
         {/* Section 1: Auth Form or Logged-in Profile */}
         {!user ? (
           <form onSubmit={handleAuthSubmit} className="space-y-3">
@@ -260,11 +380,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                 }}
                 className={`py-2 rounded-lg text-xs font-bold transition cursor-pointer ${
                   authTab === 'register'
-                    ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
+                    ? 'bg-blue-500/25 text-blue-200 border border-blue-400/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                회원가입 (가입비 1만원)
+                회원가입 ({accountType === 'enterprise' ? '기업용' : '개인용'})
               </button>
               <button
                 type="button"
@@ -274,7 +394,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                 }}
                 className={`py-2 rounded-lg text-xs font-bold transition cursor-pointer ${
                   authTab === 'login'
-                    ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
+                    ? 'bg-blue-500/25 text-blue-200 border border-blue-400/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
@@ -286,14 +406,14 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
               <>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                    이름 (닉네임)
+                    {accountType === 'enterprise' ? '기업명 / 담당자명' : '이름 (닉네임)'}
                   </label>
                   <input
                     type="text"
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="홍길동"
+                    placeholder={accountType === 'enterprise' ? '라이프에너지 주식회사' : '홍길동'}
                     className="w-full rounded-xl bg-black/50 border border-white/15 px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                   />
                 </div>
@@ -350,40 +470,101 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
               {loading
                 ? '처리 중...'
                 : authTab === 'register'
-                ? '회원가입 후 원화 결제 진행 →'
+                ? '회원가입 후 단계별 토큰 결제 →'
                 : '로그인하기'}
             </button>
           </form>
         ) : (
           <div className="space-y-4">
-            {/* User Status Card */}
-            <div className="rounded-xl bg-black/45 border border-white/10 p-3.5 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-sm font-bold text-white">{user.name}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                      user.membership_status === 'active'
-                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                        : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+            {/* User & Token Status Card */}
+            <div className="rounded-xl bg-black/45 border border-white/10 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-bold text-white">{user.name}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/10 text-slate-200">
+                      {accountType === 'enterprise' ? '🏢 기업용' : '👤 개인용'}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        user.membership_status === 'active'
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                          : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                      }`}
+                    >
+                      {user.membership_status === 'active' ? '✅ 정회원' : '⏳ 토큰 충전 대기'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                    {user.email}
+                    {user.phone ? ` • ${user.phone}` : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 text-xs font-semibold text-slate-300 hover:text-white shrink-0 cursor-pointer"
+                >
+                  로그아웃
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-white/10 text-center">
+                <div className="rounded-lg bg-cyan-500/10 border border-cyan-400/25 py-1.5 px-2">
+                  <div className="text-[10px] text-slate-400">보유 토큰</div>
+                  <div className="text-sm font-extrabold text-cyan-300 tabular-nums">
+                    🪙 {(user.token_balance ?? 0).toLocaleString('ko-KR')}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white/5 border border-white/10 py-1.5 px-2">
+                  <div className="text-[10px] text-slate-400">누적 사용</div>
+                  <div className="text-sm font-bold text-slate-200 tabular-nums">
+                    {Math.floor((user.total_used_seconds ?? 0) / 60)}분
+                  </div>
+                </div>
+                <div
+                  className={`rounded-lg border py-1.5 px-2 ${
+                    overageMinutes > 0
+                      ? 'bg-rose-500/15 border-rose-400/40'
+                      : 'bg-white/5 border-white/10'
+                  }`}
+                >
+                  <div className="text-[10px] text-slate-400">초과 정산액</div>
+                  <div
+                    className={`text-sm font-extrabold tabular-nums ${
+                      overageMinutes > 0 ? 'text-rose-300' : 'text-slate-300'
                     }`}
                   >
-                    {user.membership_status === 'active' ? '✅ 정회원 활성화' : '⏳ 가입비 결제 대기'}
-                  </span>
-                </div>
-                <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                  {user.email}
-                  {user.phone ? ` • ${user.phone}` : ''}
+                    {overageAmountKrw.toLocaleString('ko-KR')}원
+                  </div>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="px-3 py-1.5 rounded-lg bg-white/10 text-xs font-semibold text-slate-300 hover:text-white shrink-0 cursor-pointer"
-              >
-                로그아웃
-              </button>
             </div>
+
+            {/* Overage Settlement Alert when tokens exhausted */}
+            {user.membership_status === 'active' && (user.token_balance ?? 0) <= 0 && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-400/50 p-3 space-y-2">
+                <div className="text-xs font-extrabold text-rose-200">
+                  ⚠️ 보유 토큰이 모두 소진되었습니다!
+                </div>
+                <p className="text-[11px] text-rose-100/90">
+                  사용시간에 따라 분당{' '}
+                  <strong>{overageRate.toLocaleString('ko-KR')}원</strong>
+                  ({accountType === 'enterprise' ? '기업용 할인가' : '개인용'})이 적용됩니다.
+                  아래 추가 시간 충전 또는 초과 사용 정산 결제를 진행해 주세요.
+                </p>
+                {overageMinutes > 0 && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleStartPayment('overage_settlement')}
+                    className="w-full py-2 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-400 transition cursor-pointer"
+                  >
+                    초과 사용시간 {overageMinutes}분 정산하기 ({overageAmountKrw.toLocaleString('ko-KR')}원)
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Mock Checkout Overlay inside Modal */}
             {mockOrder ? (
@@ -397,6 +578,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                 <div className="p-3 rounded-xl bg-black/50 border border-white/10 space-y-1">
                   <div className="text-xs text-slate-400">상품명</div>
                   <div className="text-sm font-bold text-white">{mockOrder.orderName}</div>
+                  {mockOrder.tokensGranted > 0 && (
+                    <div className="text-xs font-bold text-emerald-300">
+                      지급 토큰: +{mockOrder.tokensGranted.toLocaleString('ko-KR')} 토큰
+                    </div>
+                  )}
                   <div className="text-lg font-extrabold text-cyan-300 tabular-nums pt-1">
                     {mockOrder.amount.toLocaleString('ko-KR')}원 (KRW)
                   </div>
@@ -421,12 +607,14 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
               </div>
             ) : (
               <>
-                {/* Pricing Plans */}
-                <div className="space-y-2.5">
+                {/* Tiered Token Plans */}
+                <div className="space-y-2">
                   <div className="text-xs font-bold text-slate-300">
-                    요금제 선택 (원화 KRW 결제 · 서버 금액 검증)
+                    {accountType === 'enterprise'
+                      ? '🏢 기업용 단계별 토큰 요금제 (추천)'
+                      : '👤 개인용 단계별 토큰 요금제 (가입비 1만원~)'}
                   </div>
-                  {plans.map((plan) => {
+                  {filteredPlans.map((plan) => {
                     const selected = selectedPlanId === plan.id;
                     return (
                       <button
@@ -459,7 +647,9 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                             <div className="text-base font-extrabold text-cyan-300 tabular-nums">
                               {plan.priceKrw.toLocaleString('ko-KR')}원
                             </div>
-                            <div className="text-[10px] text-slate-400">{plan.billingLabel}</div>
+                            <div className="text-[10px] text-emerald-300 font-bold">
+                              🪙 {plan.tokens.toLocaleString('ko-KR')} 토큰
+                            </div>
                           </div>
                         </div>
                         <ul className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-slate-300">
@@ -475,17 +665,50 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                   })}
                 </div>
 
+                {/* Usage-based Extra Time Top-ups */}
+                {topupPacks.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[11px] font-bold text-slate-300">
+                      ⏱️ 토큰 소진 시 사용시간별 추가 충전 (분당 {overageRate}원)
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {topupPacks.map((pack) => {
+                        const selected = selectedPlanId === pack.id;
+                        const packPrice = pack.priceKrw[accountType];
+                        return (
+                          <button
+                            key={pack.id}
+                            type="button"
+                            onClick={() => setSelectedPlanId(pack.id)}
+                            className={`rounded-xl p-2.5 border text-center transition cursor-pointer ${
+                              selected
+                                ? 'bg-amber-500/20 border-amber-400 text-amber-100'
+                                : 'bg-black/35 border-white/10 text-slate-300 hover:border-white/25'
+                            }`}
+                          >
+                            <div className="text-xs font-extrabold">+{pack.minutes}분</div>
+                            <div className="text-[10px] text-cyan-300 font-bold">
+                              {pack.tokens}토큰
+                            </div>
+                            <div className="text-[11px] font-bold text-white mt-0.5 tabular-nums">
+                              {packPrice.toLocaleString('ko-KR')}원
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <button
                   type="button"
                   disabled={loading}
-                  onClick={handleStartPayment}
+                  onClick={() => void handleStartPayment()}
                   className="w-full py-3.5 rounded-xl bg-gradient-to-r from-[#0064FF] to-cyan-500 text-white text-sm font-extrabold shadow-lg hover:brightness-110 transition cursor-pointer disabled:opacity-50"
                 >
                   {loading
                     ? '결제창 준비 중...'
-                    : `토스페이먼츠로 ${(
-                        plans.find((p) => p.id === selectedPlanId)?.priceKrw ?? 10000
-                      ).toLocaleString('ko-KR')}원 결제하기`}
+                    : `토스페이먼츠로 ${selectedButtonPrice.toLocaleString('ko-KR')}원 결제하기`}
                 </button>
               </>
             )}
@@ -493,7 +716,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
             {/* Recent Orders */}
             {orders.length > 0 && (
               <div className="space-y-2 pt-2 border-t border-white/10">
-                <div className="text-xs font-bold text-slate-300">최근 결제 내역</div>
+                <div className="text-xs font-bold text-slate-300">최근 결제 · 토큰 지급 내역</div>
                 <div className="space-y-1.5 max-h-36 overflow-y-auto">
                   {orders.map((ord) => (
                     <div
@@ -502,7 +725,10 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="font-bold text-white truncate">{ord.order_name}</div>
-                        <div className="text-slate-400 font-mono-hud">{ord.order_id}</div>
+                        <div className="text-slate-400 font-mono-hud">
+                          {ord.order_id}
+                          {ord.tokens_granted > 0 ? ` • +${ord.tokens_granted}토큰` : ''}
+                        </div>
                       </div>
                       <div className="text-right shrink-0">
                         <div className="font-bold text-cyan-300 tabular-nums">
