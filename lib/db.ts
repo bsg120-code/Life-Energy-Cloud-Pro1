@@ -99,6 +99,17 @@ db.exec(`
     is_locked INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
   );
+
+  CREATE TABLE IF NOT EXISTS settlement_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL UNIQUE,
+    total_amount INTEGER NOT NULL,
+    dev_amount INTEGER NOT NULL,
+    dist_amount INTEGER NOT NULL,
+    dev_account_snapshot TEXT NOT NULL,
+    dist_account_snapshot TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `);
 
 // Safe migrations for existing SQLite databases
@@ -397,6 +408,24 @@ export function markOrderPaid(params: {
     ).run(existingUser.id);
   }
 
+  // Automatically split paid amount: 20% Developer / 80% Distributor into settlement_ledger
+  const accounts = getSettlementAccounts();
+  const devAmount = Math.round(order.amount * 0.2);
+  const distAmount = order.amount - devAmount;
+  const devSnapshot = accounts.dev_account_number
+    ? `${accounts.dev_bank_name} ${accounts.dev_account_number} (${accounts.dev_account_holder})`
+    : '미등록';
+  const distSnapshot = accounts.dist_account_number
+    ? `${accounts.dist_bank_name} ${accounts.dist_account_number} (${accounts.dist_account_holder})`
+    : '미등록';
+
+  db.prepare(
+    `INSERT OR IGNORE INTO settlement_ledger (
+       order_id, total_amount, dev_amount, dist_amount,
+       dev_account_snapshot, dist_account_snapshot, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(order.order_id, order.amount, devAmount, distAmount, devSnapshot, distSnapshot, now);
+
   return {
     order: getOrderById(params.orderId)!,
     user: getUserById(order.user_id)!,
@@ -532,4 +561,36 @@ export function saveSettlementAccounts(params: {
     now
   );
   return getSettlementAccounts();
+}
+
+export interface SettlementLedgerEntry {
+  id: number;
+  order_id: string;
+  total_amount: number;
+  dev_amount: number;
+  dist_amount: number;
+  dev_account_snapshot: string;
+  dist_account_snapshot: string;
+  created_at: string;
+}
+
+export function getSettlementLedger(): {
+  entries: SettlementLedgerEntry[];
+  summary: { totalSales: number; totalDev20: number; totalDist80: number };
+} {
+  const entries = db
+    .prepare(`SELECT * FROM settlement_ledger ORDER BY id DESC LIMIT 50`)
+    .all() as unknown as SettlementLedgerEntry[];
+
+  const agg = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(total_amount), 0) AS totalSales,
+         COALESCE(SUM(dev_amount), 0) AS totalDev20,
+         COALESCE(SUM(dist_amount), 0) AS totalDist80
+       FROM settlement_ledger`
+    )
+    .get() as { totalSales: number; totalDev20: number; totalDist80: number };
+
+  return { entries, summary: agg };
 }

@@ -23,6 +23,7 @@ import { PinLockOverlay } from './components/PinLockOverlay';
 import { InstallGuideModal, PinSettingsModal } from './components/Modals';
 import { GeminiAdvisorModal } from './components/GeminiAdvisorModal';
 import { AuthPaymentModal, AuthUser, OrderRecord } from './components/AuthPaymentModal';
+import { AdminSettlementModal } from './components/AdminSettlementModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -67,6 +68,10 @@ export default function App() {
   const [showInstallGuide, setShowInstallGuide] = useState<boolean>(false);
   const [showAiAdvisor, setShowAiAdvisor] = useState<boolean>(false);
   const [showAuthPayment, setShowAuthPayment] = useState<boolean>(false);
+  const [showAdminSettlement, setShowAdminSettlement] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('admin') === '1';
+  });
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authOrders, setAuthOrders] = useState<OrderRecord[]>([]);
   const TRIAL_LIMIT = 3;
@@ -630,10 +635,10 @@ export default function App() {
         const statusData = await statusResp.json();
         if (!statusData.canDeploy) {
           showToast(
-            '🔒 서버 주소를 배포하려면 먼저 개발자(20%)·배포자(80%) 결제 계좌를 등록해 주세요!',
+            '🔒 서버 주소를 배포하려면 먼저 관리자가 개발자(20%)·배포자(80%) 정산 계좌를 등록해야 합니다.',
             'warning'
           );
-          setShowAuthPayment(true);
+          setShowAdminSettlement(true);
           return;
         }
       }
@@ -726,6 +731,17 @@ export default function App() {
                   }`
                 : '💳 회원가입 · 원화결제'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            className="mode-btn border-amber-400/40 text-amber-200"
+            onClick={() => {
+              sounds.playTap();
+              setShowAdminSettlement(true);
+            }}
+          >
+            <span>🛠️ 정산·배포 관리</span>
           </button>
 
           <button
@@ -1282,6 +1298,13 @@ export default function App() {
                 setAuthUser(u);
                 setAuthOrders(ords);
               }}
+              onShowToast={showToast}
+            />
+
+            {/* 12. Developer / Distributor Settlement & Deployment Admin Modal */}
+            <AdminSettlementModal
+              open={showAdminSettlement}
+              onClose={() => setShowAdminSettlement(false)}
               onShowToast={showToast}
             />
           </div>

@@ -23,6 +23,7 @@ import {
   getOrderById,
   getOrdersByUserId,
   getSettlementAccounts,
+  getSettlementLedger,
   getUserById,
   getUserBySessionToken,
   markOrderPaid,
@@ -328,19 +329,10 @@ async function startServer() {
       tokensGranted,
     });
 
-    const devAmount = Math.round(order.amount * 0.2);
-    const distAmount = order.amount - devAmount;
-
     res.json({
       orderId: order.order_id,
       orderName: order.order_name,
       amount: order.amount,
-      splitAmount: {
-        developerPercent: 20,
-        distributorPercent: 80,
-        developerAmount: devAmount,
-        distributorAmount: distAmount,
-      },
       tokensGranted: order.tokens_granted,
       currency: order.currency,
       customerName: effectiveUser.name,
@@ -352,7 +344,7 @@ async function startServer() {
     });
   });
 
-  // Settlement Bank Accounts & Direct Server URL Deployment Gate
+  // Public deployment readiness check (NEVER exposes bank account details to members)
   app.get('/api/deployment/status', (_req, res) => {
     const accounts = getSettlementAccounts();
     const canDeploy = Boolean(
@@ -360,16 +352,38 @@ async function startServer() {
     );
     res.json({
       canDeploy,
-      accounts,
       publicServerUrl: (process.env.APP_URL || '').trim(),
     });
   });
 
-  app.get('/api/settlement/accounts', (_req, res) => {
-    res.json({ accounts: getSettlementAccounts() });
+  // Developer/Distributor-only Settlement Account Management (requires DEV_ADMIN_KEY)
+  function isValidDevAdminKey(input: unknown): boolean {
+    const expected = (process.env.DEV_ADMIN_KEY || 'dev-admin-2026').trim();
+    const actual = typeof input === 'string' ? input.trim() : '';
+    if (!actual || actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+  }
+
+  app.post('/api/admin/settlement/status', (req, res) => {
+    if (!isValidDevAdminKey(req.body?.devAdminKey)) {
+      res.status(403).json({ error: '개발자 전용 키가 올바르지 않습니다.' });
+      return;
+    }
+    const accounts = getSettlementAccounts();
+    const { entries, summary } = getSettlementLedger();
+    const canDeploy = Boolean(
+      accounts.is_locked && accounts.dev_account_number && accounts.dist_account_number
+    );
+    res.json({
+      accounts,
+      ledger: entries,
+      summary,
+      canDeploy,
+      publicServerUrl: (process.env.APP_URL || '').trim(),
+    });
   });
 
-  app.post('/api/settlement/accounts', (req, res) => {
+  app.post('/api/admin/settlement/accounts', (req, res) => {
     const {
       dev_bank_name,
       dev_account_number,
@@ -379,6 +393,11 @@ async function startServer() {
       dist_account_holder,
       devAdminKey,
     } = req.body ?? {};
+
+    if (!isValidDevAdminKey(devAdminKey)) {
+      res.status(403).json({ error: '개발자 전용 키가 올바르지 않습니다. 개발자만 계좌를 등록·변경할 수 있습니다.' });
+      return;
+    }
 
     if (
       !dev_bank_name?.trim() ||
@@ -392,17 +411,6 @@ async function startServer() {
       return;
     }
 
-    const current = getSettlementAccounts();
-    if (current.is_locked) {
-      const expectedKey = (process.env.DEV_ADMIN_KEY || 'dev-admin-2026').trim();
-      if (!devAdminKey || String(devAdminKey).trim() !== expectedKey) {
-        res.status(403).json({
-          error: '계좌는 1회 등록 후 고정되었습니다. 변경하려면 개발자 전용 변경 키가 필요합니다.',
-        });
-        return;
-      }
-    }
-
     const saved = saveSettlementAccounts({
       dev_bank_name,
       dev_account_number,
@@ -411,51 +419,7 @@ async function startServer() {
       dist_account_number,
       dist_account_holder,
     });
-    res.json({ ok: true, accounts: saved });
-  });
-
-  // Bank transfer confirmation (20% Developer + 80% Distributor split)
-  app.post('/api/payments/bank-transfer/confirm', (req, res) => {
-    try {
-      const { orderId, depositorName } = req.body ?? {};
-      if (!orderId) {
-        res.status(400).json({ error: '주문 번호가 필요합니다.' });
-        return;
-      }
-      const order = getOrderById(String(orderId));
-      if (!order) {
-        res.status(404).json({ error: '주문을 찾을 수 없습니다.' });
-        return;
-      }
-      if (order.status === 'PAID') {
-        const user = getUserById(order.user_id);
-        res.json({ ok: true, alreadyPaid: true, order, user });
-        return;
-      }
-
-      const accounts = getSettlementAccounts();
-      if (!accounts.dev_account_number || !accounts.dist_account_number) {
-        res.status(400).json({ error: '개발자(20%) 및 배포자(80%) 입금 계좌가 먼저 등록되어야 합니다.' });
-        return;
-      }
-
-      const devAmount = Math.round(order.amount * 0.2);
-      const distAmount = order.amount - devAmount;
-      const result = markOrderPaid({
-        orderId: order.order_id,
-        paymentKey: `bank_split_${Date.now()}`,
-        method: `통장입금(개발자20% ${devAmount.toLocaleString('ko-KR')}원 / 배포자80% ${distAmount.toLocaleString('ko-KR')}원${
-          depositorName ? ` · 입금자:${String(depositorName).trim()}` : ''
-        })`,
-        receiptUrl: null,
-      });
-      const orders = getOrdersByUserId(result.user.id);
-      res.json({ ok: true, order: result.order, user: result.user, orders });
-    } catch (error: unknown) {
-      res.status(500).json({
-        error: error instanceof Error ? error.message : '통장입금 확인 처리 중 오류가 발생했습니다.',
-      });
-    }
+    res.json({ ok: true, accounts: saved, canDeploy: true });
   });
 
   // Payments: Confirm order (verifies amount & currency on server)
