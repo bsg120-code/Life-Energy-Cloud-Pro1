@@ -69,7 +69,7 @@ export default function App() {
   const [showAuthPayment, setShowAuthPayment] = useState<boolean>(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authOrders, setAuthOrders] = useState<OrderRecord[]>([]);
-  const TRIAL_LIMIT = 2;
+  const TRIAL_LIMIT = 3;
   const [trialCount, setTrialCount] = useState<number>(() => {
     if (typeof window === 'undefined') return 0;
     const saved = parseInt(window.localStorage.getItem('lec_pro_trial_count') || '0', 10);
@@ -354,7 +354,7 @@ export default function App() {
 
       if (trialCount >= TRIAL_LIMIT) {
         sounds.playTap();
-        showToast('무료 체험 2회가 완료되었습니다. 회원가입(가입비 1만원) 후 계속 이용해 주세요!', 'warning');
+        showToast('무료 체험 3회가 완료되었습니다. 회원가입(가입비 1만원) 후 계속 이용해 주세요!', 'warning');
         setShowAuthPayment(true);
         return false;
       }
@@ -367,7 +367,7 @@ export default function App() {
         // ignore storage errors
       }
       showToast(
-        `🎁 무료 체험 ${nextCount}/${TRIAL_LIMIT}회 시작! (체험 후 회원가입·원화결제 시 무제한)`,
+        `🎁 무료 체험 ${nextCount}/${TRIAL_LIMIT}회 시작! (회원가입 전 체험 중)`,
         'info'
       );
       return true;
@@ -926,8 +926,8 @@ export default function App() {
               >
                 <span className="text-[11px] font-bold text-cyan-100 truncate">
                   {trialCount < TRIAL_LIMIT
-                    ? `🎁 무료 체험 ${TRIAL_LIMIT - trialCount}/${TRIAL_LIMIT}회 남음 • PIN 없이 바로 체험 가능`
-                    : '🔒 무료 체험 2회 완료 • 회원가입(1만원) 후 계속 이용'}
+                    ? `🎁 무료 체험 ${TRIAL_LIMIT - trialCount}/${TRIAL_LIMIT}회 남음 • 회원가입 전 바로 체험 가능`
+                    : '🔒 무료 체험 3회 완료 • 회원가입(1만원) 후 계속 이용'}
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-blue-500/35 border border-blue-300/50 text-[10px] font-extrabold text-white shrink-0">
                   회원가입 · 결제
