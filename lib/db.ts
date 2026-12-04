@@ -83,6 +83,18 @@ db.exec(`
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS settlement_accounts (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    dev_bank_name TEXT NOT NULL DEFAULT '',
+    dev_account_number TEXT NOT NULL DEFAULT '',
+    dev_account_holder TEXT NOT NULL DEFAULT '',
+    dist_bank_name TEXT NOT NULL DEFAULT '',
+    dist_account_number TEXT NOT NULL DEFAULT '',
+    dist_account_holder TEXT NOT NULL DEFAULT '',
+    is_locked INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT ''
+  );
 `);
 
 // Safe migrations for existing SQLite databases
@@ -351,4 +363,92 @@ export function deductTimerTokens(
     requiredTokens,
     shortageTokens: 0,
   };
+}
+
+export interface SettlementAccounts {
+  dev_bank_name: string;
+  dev_account_number: string;
+  dev_account_holder: string;
+  dist_bank_name: string;
+  dist_account_number: string;
+  dist_account_holder: string;
+  is_locked: boolean;
+  updated_at: string;
+}
+
+export function getSettlementAccounts(): SettlementAccounts {
+  const row = db
+    .prepare(`SELECT * FROM settlement_accounts WHERE id = 1`)
+    .get() as
+    | {
+        dev_bank_name: string;
+        dev_account_number: string;
+        dev_account_holder: string;
+        dist_bank_name: string;
+        dist_account_number: string;
+        dist_account_holder: string;
+        is_locked: number;
+        updated_at: string;
+      }
+    | undefined;
+
+  if (!row) {
+    return {
+      dev_bank_name: '',
+      dev_account_number: '',
+      dev_account_holder: '',
+      dist_bank_name: '',
+      dist_account_number: '',
+      dist_account_holder: '',
+      is_locked: false,
+      updated_at: '',
+    };
+  }
+
+  return {
+    dev_bank_name: row.dev_bank_name,
+    dev_account_number: row.dev_account_number,
+    dev_account_holder: row.dev_account_holder,
+    dist_bank_name: row.dist_bank_name,
+    dist_account_number: row.dist_account_number,
+    dist_account_holder: row.dist_account_holder,
+    is_locked: Boolean(row.is_locked),
+    updated_at: row.updated_at,
+  };
+}
+
+export function saveSettlementAccounts(params: {
+  dev_bank_name: string;
+  dev_account_number: string;
+  dev_account_holder: string;
+  dist_bank_name: string;
+  dist_account_number: string;
+  dist_account_holder: string;
+}): SettlementAccounts {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO settlement_accounts (
+       id, dev_bank_name, dev_account_number, dev_account_holder,
+       dist_bank_name, dist_account_number, dist_account_holder,
+       is_locked, updated_at
+     ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       dev_bank_name = excluded.dev_bank_name,
+       dev_account_number = excluded.dev_account_number,
+       dev_account_holder = excluded.dev_account_holder,
+       dist_bank_name = excluded.dist_bank_name,
+       dist_account_number = excluded.dist_account_number,
+       dist_account_holder = excluded.dist_account_holder,
+       is_locked = 1,
+       updated_at = excluded.updated_at`
+  ).run(
+    params.dev_bank_name.trim(),
+    params.dev_account_number.trim(),
+    params.dev_account_holder.trim(),
+    params.dist_bank_name.trim(),
+    params.dist_account_number.trim(),
+    params.dist_account_holder.trim(),
+    now
+  );
+  return getSettlementAccounts();
 }

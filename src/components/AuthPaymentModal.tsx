@@ -51,6 +51,16 @@ export interface TopupPackItem {
   priceKrw: Record<AccountType, number>;
 }
 
+export interface SettlementAccountsState {
+  dev_bank_name: string;
+  dev_account_number: string;
+  dev_account_holder: string;
+  dist_bank_name: string;
+  dist_account_number: string;
+  dist_account_holder: string;
+  is_locked: boolean;
+}
+
 declare global {
   interface Window {
     TossPayments?: (clientKey: string) => {
@@ -92,6 +102,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     enterprise: 400,
   });
   const [selectedPlanId, setSelectedPlanId] = useState<string>('personal_basic');
+  const [paymentMethod, setPaymentMethod] = useState<'toss' | 'bank_split'>('toss');
   const [tossMode, setTossMode] = useState<'test' | 'mock'>('mock');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -101,6 +112,26 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     amount: number;
     tokensGranted: number;
   } | null>(null);
+  const [bankOrder, setBankOrder] = useState<{
+    orderId: string;
+    orderName: string;
+    amount: number;
+    tokensGranted: number;
+    developerAmount: number;
+    distributorAmount: number;
+  } | null>(null);
+  const [depositorName, setDepositorName] = useState('');
+  const [accounts, setAccounts] = useState<SettlementAccountsState>({
+    dev_bank_name: '',
+    dev_account_number: '',
+    dev_account_holder: '',
+    dist_bank_name: '',
+    dist_account_number: '',
+    dist_account_holder: '',
+    is_locked: false,
+  });
+  const [editingLockedAccounts, setEditingLockedAccounts] = useState(false);
+  const [devAdminKey, setDevAdminKey] = useState('');
 
   useEffect(() => {
     if (user?.account_type) {
@@ -117,6 +148,16 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
         if (Array.isArray(data.topupPacks)) setTopupPacks(data.topupPacks);
         if (data.overageRates) setOverageRates(data.overageRates);
         if (data.mode === 'test' || data.mode === 'mock') setTossMode(data.mode);
+      })
+      .catch(() => {});
+
+    fetch('/api/settlement/accounts')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.accounts) {
+          setAccounts(data.accounts);
+          setEditingLockedAccounts(false);
+        }
       })
       .catch(() => {});
   }, [open]);
@@ -221,6 +262,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
     setErrorMsg(null);
     setLoading(true);
     try {
+      if (paymentMethod === 'bank_split' && (!accounts.dev_account_number || !accounts.dist_account_number)) {
+        setErrorMsg('통장입금을 진행하려면 먼저 개발자(20%) 및 배포자(80%) 통장 계좌를 등록해 주세요.');
+        return;
+      }
+
       const resp = await fetch('/api/payments/prepare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -229,6 +275,21 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       const data = await resp.json();
       if (!resp.ok) {
         setErrorMsg(data.error || '주문 생성에 실패했습니다.');
+        return;
+      }
+
+      if (paymentMethod === 'bank_split') {
+        const devAmt = data.splitAmount?.developerAmount ?? Math.round(data.amount * 0.2);
+        const distAmt = data.splitAmount?.distributorAmount ?? data.amount - devAmt;
+        setDepositorName(user?.name || '');
+        setBankOrder({
+          orderId: data.orderId,
+          orderName: data.orderName,
+          amount: data.amount,
+          tokensGranted: data.tokensGranted ?? 0,
+          developerAmount: devAmt,
+          distributorAmount: distAmt,
+        });
         return;
       }
 
@@ -265,6 +326,66 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : '결제창 호출 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSaveSettlementAccounts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setLoading(true);
+    try {
+      const resp = await fetch('/api/settlement/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...accounts,
+          devAdminKey: accounts.is_locked ? devAdminKey : undefined,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setErrorMsg(data.error || '계좌 저장에 실패했습니다.');
+        return;
+      }
+      setAccounts(data.accounts);
+      setEditingLockedAccounts(false);
+      setDevAdminKey('');
+      onShowToast('🔒 개발자(20%) · 배포자(80%) 입금 계좌가 저장 및 고정되었습니다.', 'success');
+    } catch {
+      setErrorMsg('계좌 저장 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmBankTransfer = async () => {
+    if (!bankOrder) return;
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch('/api/payments/bank-transfer/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: bankOrder.orderId,
+          depositorName,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setErrorMsg(data.error || '입금 확인 처리에 실패했습니다.');
+        return;
+      }
+      onAuthSuccess(data.user, data.orders || []);
+      setBankOrder(null);
+      onShowToast(
+        `🏦 분할 입금 확인 완료! (개발자 20% ${bankOrder.developerAmount.toLocaleString('ko-KR')}원 / 배포자 80% ${bankOrder.distributorAmount.toLocaleString('ko-KR')}원)`,
+        'success'
+      );
+    } catch {
+      setErrorMsg('입금 확인 요청 중 오류가 발생했습니다.');
     } finally {
       setLoading(false);
     }
@@ -562,8 +683,80 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
               </div>
             )}
 
-            {/* Mock Checkout Overlay inside Modal */}
-            {mockOrder ? (
+            {/* Bank Split Checkout Overlay inside Modal */}
+            {bankOrder ? (
+              <div className="rounded-2xl bg-slate-900/95 border border-emerald-400/50 p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-emerald-300">
+                    🏦 무통장 분할 입금 안내 (개발자 20% / 배포자 80%)
+                  </span>
+                  <span className="text-[11px] text-slate-400 font-mono-hud">{bankOrder.orderId}</span>
+                </div>
+                <div className="text-xs text-slate-300">
+                  상품: <strong className="text-white">{bankOrder.orderName}</strong> (총{' '}
+                  <strong className="text-cyan-300">{bankOrder.amount.toLocaleString('ko-KR')}원</strong>)
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="rounded-xl bg-black/50 border border-cyan-400/35 p-3 space-y-1">
+                    <div className="text-[11px] font-bold text-cyan-300">
+                      👨‍💻 개발자 입금 계좌 (20%)
+                    </div>
+                    <div className="text-base font-extrabold text-white tabular-nums">
+                      {bankOrder.developerAmount.toLocaleString('ko-KR')}원
+                    </div>
+                    <div className="text-[11px] text-slate-300">
+                      {accounts.dev_bank_name} • {accounts.dev_account_number}
+                    </div>
+                    <div className="text-[11px] text-slate-400">예금주: {accounts.dev_account_holder}</div>
+                  </div>
+
+                  <div className="rounded-xl bg-black/50 border border-violet-400/35 p-3 space-y-1">
+                    <div className="text-[11px] font-bold text-violet-300">
+                      🚀 배포자 입금 계좌 (80%)
+                    </div>
+                    <div className="text-base font-extrabold text-white tabular-nums">
+                      {bankOrder.distributorAmount.toLocaleString('ko-KR')}원
+                    </div>
+                    <div className="text-[11px] text-slate-300">
+                      {accounts.dist_bank_name} • {accounts.dist_account_number}
+                    </div>
+                    <div className="text-[11px] text-slate-400">예금주: {accounts.dist_account_holder}</div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    입금자명
+                  </label>
+                  <input
+                    type="text"
+                    value={depositorName}
+                    onChange={(e) => setDepositorName(e.target.value)}
+                    placeholder="입금자 성함"
+                    className="w-full rounded-xl bg-black/50 border border-white/15 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBankOrder(null)}
+                    className="py-2.5 rounded-xl bg-white/10 text-xs font-bold text-slate-300 cursor-pointer"
+                  >
+                    취소
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleConfirmBankTransfer()}
+                    className="py-2.5 rounded-xl bg-emerald-600 text-xs font-extrabold text-white hover:bg-emerald-500 cursor-pointer disabled:opacity-50"
+                  >
+                    {loading ? '확인 중...' : '분할 입금 완료 확인'}
+                  </button>
+                </div>
+              </div>
+            ) : mockOrder ? (
               <div className="rounded-2xl bg-slate-900/95 border border-blue-400/50 p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-blue-300">
@@ -696,14 +889,204 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                   </div>
                 )}
 
+                {/* Payment Method Selector */}
+                <div className="space-y-2 pt-1">
+                  <div className="text-[11px] font-bold text-slate-300">결제 방법 선택</div>
+                  <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-black/45 border border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('toss')}
+                      className={`py-2 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        paymentMethod === 'toss'
+                          ? 'bg-blue-500/25 text-blue-200 border border-blue-400/50'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      💳 토스페이먼츠 결제
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('bank_split')}
+                      className={`py-2 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        paymentMethod === 'bank_split'
+                          ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      🏦 통장입금 (20% / 80%)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Developer (20%) & Distributor (80%) Bank Account Settings */}
+                {paymentMethod === 'bank_split' && (
+                  <div className="rounded-xl bg-black/40 border border-emerald-400/30 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-emerald-300">
+                        🏦 분할 입금 계좌 설정 (개발자 20% + 배포자 80%)
+                      </span>
+                      {accounts.is_locked && !editingLockedAccounts && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingLockedAccounts(true)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/40 text-[10px] font-bold text-amber-200 cursor-pointer"
+                        >
+                          🔒 고정됨 (개발자 변경)
+                        </button>
+                      )}
+                    </div>
+
+                    {accounts.is_locked && !editingLockedAccounts ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                        <div className="rounded-lg bg-black/45 border border-cyan-400/25 p-2.5">
+                          <div className="font-bold text-cyan-300">개발자 계좌 (20%)</div>
+                          <div className="text-white font-semibold mt-0.5">
+                            {accounts.dev_bank_name} {accounts.dev_account_number}
+                          </div>
+                          <div className="text-slate-400">예금주: {accounts.dev_account_holder}</div>
+                        </div>
+                        <div className="rounded-lg bg-black/45 border border-violet-400/25 p-2.5">
+                          <div className="font-bold text-violet-300">배포자 계좌 (80%)</div>
+                          <div className="text-white font-semibold mt-0.5">
+                            {accounts.dist_bank_name} {accounts.dist_account_number}
+                          </div>
+                          <div className="text-slate-400">예금주: {accounts.dist_account_holder}</div>
+                        </div>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleSaveSettlementAccounts} className="space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1.5 rounded-lg bg-black/40 border border-cyan-400/25 p-2.5">
+                            <div className="text-[11px] font-bold text-cyan-300">
+                              👨‍💻 개발자 통장 계좌 (20%)
+                            </div>
+                            <input
+                              type="text"
+                              required
+                              placeholder="은행명 (예: 국민은행)"
+                              value={accounts.dev_bank_name}
+                              onChange={(e) =>
+                                setAccounts((a) => ({ ...a, dev_bank_name: e.target.value }))
+                              }
+                              className="w-full rounded-lg bg-black/50 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+                            />
+                            <input
+                              type="text"
+                              required
+                              placeholder="계좌번호"
+                              value={accounts.dev_account_number}
+                              onChange={(e) =>
+                                setAccounts((a) => ({ ...a, dev_account_number: e.target.value }))
+                              }
+                              className="w-full rounded-lg bg-black/50 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+                            />
+                            <input
+                              type="text"
+                              required
+                              placeholder="예금주"
+                              value={accounts.dev_account_holder}
+                              onChange={(e) =>
+                                setAccounts((a) => ({ ...a, dev_account_holder: e.target.value }))
+                              }
+                              className="w-full rounded-lg bg-black/50 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5 rounded-lg bg-black/40 border border-violet-400/25 p-2.5">
+                            <div className="text-[11px] font-bold text-violet-300">
+                              🚀 배포자 통장 계좌 (80%)
+                            </div>
+                            <input
+                              type="text"
+                              required
+                              placeholder="은행명 (예: 신한은행)"
+                              value={accounts.dist_bank_name}
+                              onChange={(e) =>
+                                setAccounts((a) => ({ ...a, dist_bank_name: e.target.value }))
+                              }
+                              className="w-full rounded-lg bg-black/50 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+                            />
+                            <input
+                              type="text"
+                              required
+                              placeholder="계좌번호"
+                              value={accounts.dist_account_number}
+                              onChange={(e) =>
+                                setAccounts((a) => ({ ...a, dist_account_number: e.target.value }))
+                              }
+                              className="w-full rounded-lg bg-black/50 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+                            />
+                            <input
+                              type="text"
+                              required
+                              placeholder="예금주"
+                              value={accounts.dist_account_holder}
+                              onChange={(e) =>
+                                setAccounts((a) => ({ ...a, dist_account_holder: e.target.value }))
+                              }
+                              className="w-full rounded-lg bg-black/50 border border-white/15 px-2.5 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                        </div>
+
+                        {accounts.is_locked && (
+                          <div>
+                            <label className="block text-[10px] font-bold text-amber-300 mb-1">
+                              개발자 전용 변경 키 (.env의 DEV_ADMIN_KEY)
+                            </label>
+                            <input
+                              type="password"
+                              required
+                              placeholder="개발자 변경 키 입력"
+                              value={devAdminKey}
+                              onChange={(e) => setDevAdminKey(e.target.value)}
+                              className="w-full rounded-lg bg-black/50 border border-amber-400/40 px-2.5 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex gap-2">
+                          {accounts.is_locked && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingLockedAccounts(false);
+                                setDevAdminKey('');
+                              }}
+                              className="px-3 py-2 rounded-lg bg-white/10 text-xs font-bold text-slate-300 cursor-pointer"
+                            >
+                              취소
+                            </button>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={loading}
+                            className="flex-1 py-2 rounded-lg bg-emerald-600 text-xs font-extrabold text-white hover:bg-emerald-500 cursor-pointer disabled:opacity-50"
+                          >
+                            {accounts.is_locked
+                              ? '개발자 권한으로 계좌 변경 저장'
+                              : '계좌 1회 등록 및 고정하기'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   disabled={loading}
                   onClick={() => void handleStartPayment()}
-                  className="w-full py-3.5 rounded-xl bg-gradient-to-r from-[#0064FF] to-cyan-500 text-white text-sm font-extrabold shadow-lg hover:brightness-110 transition cursor-pointer disabled:opacity-50"
+                  className={`w-full py-3.5 rounded-xl text-white text-sm font-extrabold shadow-lg hover:brightness-110 transition cursor-pointer disabled:opacity-50 ${
+                    paymentMethod === 'bank_split'
+                      ? 'bg-gradient-to-r from-emerald-600 to-teal-500'
+                      : 'bg-gradient-to-r from-[#0064FF] to-cyan-500'
+                  }`}
                 >
                   {loading
                     ? '결제창 준비 중...'
+                    : paymentMethod === 'bank_split'
+                    ? `통장입금 ${selectedButtonPrice.toLocaleString('ko-KR')}원 (개발자 20% / 배포자 80%) 진행`
                     : `토스페이먼츠로 ${selectedButtonPrice.toLocaleString('ko-KR')}원 결제하기`}
                 </button>
               </>

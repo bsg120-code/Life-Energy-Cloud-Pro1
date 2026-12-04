@@ -22,9 +22,11 @@ import {
   deleteSession,
   getOrderById,
   getOrdersByUserId,
+  getSettlementAccounts,
   getUserById,
   getUserBySessionToken,
   markOrderPaid,
+  saveSettlementAccounts,
   updateUserAccountType,
 } from './lib/db.ts';
 
@@ -319,10 +321,19 @@ async function startServer() {
       tokensGranted,
     });
 
+    const devAmount = Math.round(order.amount * 0.2);
+    const distAmount = order.amount - devAmount;
+
     res.json({
       orderId: order.order_id,
       orderName: order.order_name,
       amount: order.amount,
+      splitAmount: {
+        developerPercent: 20,
+        distributorPercent: 80,
+        developerAmount: devAmount,
+        distributorAmount: distAmount,
+      },
       tokensGranted: order.tokens_granted,
       currency: order.currency,
       customerName: effectiveUser.name,
@@ -332,6 +343,100 @@ async function startServer() {
       tossClientKey: isTossConfigured ? TOSS_CLIENT_KEY : null,
       mode: isTossConfigured ? 'test' : 'mock',
     });
+  });
+
+  // Settlement Bank Accounts (Developer 20% + Distributor 80%)
+  app.get('/api/settlement/accounts', (_req, res) => {
+    res.json({ accounts: getSettlementAccounts() });
+  });
+
+  app.post('/api/settlement/accounts', (req, res) => {
+    const {
+      dev_bank_name,
+      dev_account_number,
+      dev_account_holder,
+      dist_bank_name,
+      dist_account_number,
+      dist_account_holder,
+      devAdminKey,
+    } = req.body ?? {};
+
+    if (
+      !dev_bank_name?.trim() ||
+      !dev_account_number?.trim() ||
+      !dev_account_holder?.trim() ||
+      !dist_bank_name?.trim() ||
+      !dist_account_number?.trim() ||
+      !dist_account_holder?.trim()
+    ) {
+      res.status(400).json({ error: '개발자(20%)와 배포자(80%) 통장 계좌 정보를 모두 입력해 주세요.' });
+      return;
+    }
+
+    const current = getSettlementAccounts();
+    if (current.is_locked) {
+      const expectedKey = (process.env.DEV_ADMIN_KEY || 'dev-admin-2026').trim();
+      if (!devAdminKey || String(devAdminKey).trim() !== expectedKey) {
+        res.status(403).json({
+          error: '계좌는 1회 등록 후 고정되었습니다. 변경하려면 개발자 전용 변경 키가 필요합니다.',
+        });
+        return;
+      }
+    }
+
+    const saved = saveSettlementAccounts({
+      dev_bank_name,
+      dev_account_number,
+      dev_account_holder,
+      dist_bank_name,
+      dist_account_number,
+      dist_account_holder,
+    });
+    res.json({ ok: true, accounts: saved });
+  });
+
+  // Bank transfer confirmation (20% Developer + 80% Distributor split)
+  app.post('/api/payments/bank-transfer/confirm', (req, res) => {
+    try {
+      const { orderId, depositorName } = req.body ?? {};
+      if (!orderId) {
+        res.status(400).json({ error: '주문 번호가 필요합니다.' });
+        return;
+      }
+      const order = getOrderById(String(orderId));
+      if (!order) {
+        res.status(404).json({ error: '주문을 찾을 수 없습니다.' });
+        return;
+      }
+      if (order.status === 'PAID') {
+        const user = getUserById(order.user_id);
+        res.json({ ok: true, alreadyPaid: true, order, user });
+        return;
+      }
+
+      const accounts = getSettlementAccounts();
+      if (!accounts.dev_account_number || !accounts.dist_account_number) {
+        res.status(400).json({ error: '개발자(20%) 및 배포자(80%) 입금 계좌가 먼저 등록되어야 합니다.' });
+        return;
+      }
+
+      const devAmount = Math.round(order.amount * 0.2);
+      const distAmount = order.amount - devAmount;
+      const result = markOrderPaid({
+        orderId: order.order_id,
+        paymentKey: `bank_split_${Date.now()}`,
+        method: `통장입금(개발자20% ${devAmount.toLocaleString('ko-KR')}원 / 배포자80% ${distAmount.toLocaleString('ko-KR')}원${
+          depositorName ? ` · 입금자:${String(depositorName).trim()}` : ''
+        })`,
+        receiptUrl: null,
+      });
+      const orders = getOrdersByUserId(result.user.id);
+      res.json({ ok: true, order: result.order, user: result.user, orders });
+    } catch (error: unknown) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : '통장입금 확인 처리 중 오류가 발생했습니다.',
+      });
+    }
   });
 
   // Payments: Confirm order (verifies amount & currency on server)
