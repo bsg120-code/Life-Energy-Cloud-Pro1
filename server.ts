@@ -131,7 +131,7 @@ async function startServer() {
   // Auth: Register
   app.post('/api/auth/register', (req, res) => {
     try {
-      const { email, name, phone, password, accountType } = req.body ?? {};
+      const { email, name, phone, password, accountType, referralCode } = req.body ?? {};
       if (!email || typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
         res.status(400).json({ error: '올바른 이메일 주소를 입력해 주세요.' });
         return;
@@ -151,7 +151,14 @@ async function startServer() {
       }
 
       const normalizedType: AccountType = accountType === 'enterprise' ? 'enterprise' : 'personal';
-      const user = createUser(email, name, phone, password, normalizedType);
+      const user = createUser(
+        email,
+        name,
+        phone,
+        password,
+        normalizedType,
+        typeof referralCode === 'string' ? referralCode : undefined
+      );
       const token = createSession(user.id);
       setSessionCookie(res, token);
       res.status(201).json({ user, orders: [] });
@@ -345,7 +352,19 @@ async function startServer() {
     });
   });
 
-  // Settlement Bank Accounts (Developer 20% + Distributor 80%)
+  // Settlement Bank Accounts & Direct Server URL Deployment Gate
+  app.get('/api/deployment/status', (_req, res) => {
+    const accounts = getSettlementAccounts();
+    const canDeploy = Boolean(
+      accounts.is_locked && accounts.dev_account_number && accounts.dist_account_number
+    );
+    res.json({
+      canDeploy,
+      accounts,
+      publicServerUrl: (process.env.APP_URL || '').trim(),
+    });
+  });
+
   app.get('/api/settlement/accounts', (_req, res) => {
     res.json({ accounts: getSettlementAccounts() });
   });

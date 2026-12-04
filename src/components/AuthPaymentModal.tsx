@@ -13,6 +13,10 @@ export interface AuthUser {
   token_balance: number;
   overage_seconds: number;
   total_used_seconds: number;
+  referral_code: string;
+  referred_by_user_id: number | null;
+  referral_count: number;
+  referral_bonus_tokens: number;
   paid_at: string | null;
   created_at: string;
 }
@@ -94,6 +98,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [referralCode, setReferralCode] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.localStorage.getItem('lec_pro_ref') || '';
+  });
+  const [publicServerUrl, setPublicServerUrl] = useState('');
 
   const [plans, setPlans] = useState<PlanItem[]>([]);
   const [topupPacks, setTopupPacks] = useState<TopupPackItem[]>([]);
@@ -151,12 +160,15 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       })
       .catch(() => {});
 
-    fetch('/api/settlement/accounts')
+    fetch('/api/deployment/status')
       .then((r) => r.json())
       .then((data) => {
         if (data.accounts) {
           setAccounts(data.accounts);
           setEditingLockedAccounts(false);
+        }
+        if (typeof data.publicServerUrl === 'string') {
+          setPublicServerUrl(data.publicServerUrl);
         }
       })
       .catch(() => {});
@@ -223,7 +235,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
       const endpoint = authTab === 'register' ? '/api/auth/register' : '/api/auth/login';
       const body =
         authTab === 'register'
-          ? { email, name, phone, password, accountType }
+          ? { email, name, phone, password, accountType, referralCode: referralCode.trim() }
           : { email, password };
       const resp = await fetch(endpoint, {
         method: 'POST',
@@ -582,6 +594,21 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
               />
             </div>
 
+            {authTab === 'register' && (
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                  추천인 코드 (선택 · 입력 후 첫 결제 시 +3토큰 보너스)
+                </label>
+                <input
+                  type="text"
+                  value={referralCode}
+                  onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                  placeholder="예: LEC1A2B3C"
+                  className="w-full rounded-xl bg-black/50 border border-white/15 px-3 py-2 text-xs text-cyan-200 font-mono-hud placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                />
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={loading}
@@ -637,9 +664,9 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                   </div>
                 </div>
                 <div className="rounded-lg bg-white/5 border border-white/10 py-1.5 px-2">
-                  <div className="text-[10px] text-slate-400">누적 사용</div>
-                  <div className="text-sm font-bold text-slate-200 tabular-nums">
-                    {Math.floor((user.total_used_seconds ?? 0) / 60)}분
+                  <div className="text-[10px] text-slate-400">추천 성공</div>
+                  <div className="text-sm font-bold text-emerald-300 tabular-nums">
+                    {user.referral_count ?? 0}명 (+{user.referral_bonus_tokens ?? 0})
                   </div>
                 </div>
                 <div
@@ -649,17 +676,84 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                       : 'bg-white/5 border-white/10'
                   }`}
                 >
-                  <div className="text-[10px] text-slate-400">초과 정산액</div>
-                  <div
-                    className={`text-sm font-extrabold tabular-nums ${
-                      overageMinutes > 0 ? 'text-rose-300' : 'text-slate-300'
-                    }`}
-                  >
-                    {overageAmountKrw.toLocaleString('ko-KR')}원
+                  <div className="text-[10px] text-slate-400">내 추천코드</div>
+                  <div className="text-xs font-extrabold text-white font-mono-hud pt-0.5">
+                    {user.referral_code}
                   </div>
                 </div>
               </div>
             </div>
+
+            {/* Direct Server Deployment & Member Referral Card */}
+            {(() => {
+              const canDeploy = Boolean(
+                accounts.is_locked && accounts.dev_account_number && accounts.dist_account_number
+              );
+              const baseUrl = publicServerUrl || window.location.origin;
+              const referralDeployUrl = `${baseUrl}/?ref=${encodeURIComponent(user.referral_code)}`;
+
+              return (
+                <div className="rounded-xl bg-black/45 border border-cyan-400/30 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-cyan-300">
+                      🚀 서버 주소 직접 배포 & 회원 추천
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        canDeploy
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                          : 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                      }`}
+                    >
+                      {canDeploy ? '✅ 배포 가능' : '🔒 계좌 등록 필요'}
+                    </span>
+                  </div>
+
+                  {!canDeploy ? (
+                    <div className="text-[11px] text-amber-200/90 space-y-1.5">
+                      <p>
+                        서버 주소를 직접 배포하려면 먼저 <strong>개발자(20%) · 배포자(80%) 결제 계좌</strong>를 등록해 주세요.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('bank_split')}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/25 border border-amber-400/50 text-[11px] font-bold text-amber-100 cursor-pointer"
+                      >
+                        🏦 결제 계좌 등록하러 가기
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="text-[11px] text-slate-300">
+                        추천 링크로 가입 후 첫 결제 시 <strong>추천인 +5토큰 / 가입자 +3토큰</strong>이 자동 지급됩니다.
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={referralDeployUrl}
+                          className="flex-1 rounded-lg bg-black/60 border border-white/15 px-2.5 py-1.5 text-[11px] text-cyan-200 font-mono-hud"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(referralDeployUrl);
+                              onShowToast('🚀 서버 배포 · 추천 주소가 복사되었습니다!', 'success');
+                            } catch {
+                              onShowToast('주소를 직접 선택해 복사해 주세요.', 'info');
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-cyan-500/25 border border-cyan-400/50 text-[11px] font-bold text-cyan-100 shrink-0 cursor-pointer"
+                        >
+                          주소 복사
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Overage Settlement Alert when tokens exhausted */}
             {user.membership_status === 'active' && (user.token_balance ?? 0) <= 0 && (

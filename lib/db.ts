@@ -15,6 +15,10 @@ export interface DbUser {
   token_balance: number;
   overage_seconds: number;
   total_used_seconds: number;
+  referral_code: string;
+  referred_by_user_id: number | null;
+  referral_count: number;
+  referral_bonus_tokens: number;
   paid_at: string | null;
   created_at: string;
 }
@@ -104,6 +108,10 @@ const safeMigrations = [
   `ALTER TABLE users ADD COLUMN token_balance INTEGER NOT NULL DEFAULT 0;`,
   `ALTER TABLE users ADD COLUMN overage_seconds INTEGER NOT NULL DEFAULT 0;`,
   `ALTER TABLE users ADD COLUMN total_used_seconds INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE users ADD COLUMN referral_code TEXT;`,
+  `ALTER TABLE users ADD COLUMN referred_by_user_id INTEGER;`,
+  `ALTER TABLE users ADD COLUMN referral_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE users ADD COLUMN referral_bonus_tokens INTEGER NOT NULL DEFAULT 0;`,
   `ALTER TABLE orders ADD COLUMN tokens_granted INTEGER NOT NULL DEFAULT 0;`,
 ];
 for (const sql of safeMigrations) {
@@ -131,25 +139,57 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 const USER_SELECT_FIELDS = `
   id, email, name, phone, account_type, membership_status, plan_id,
-  token_balance, overage_seconds, total_used_seconds, paid_at, created_at
+  token_balance, overage_seconds, total_used_seconds,
+  referral_code, referred_by_user_id, referral_count, referral_bonus_tokens,
+  paid_at, created_at
 `;
+
+function generateReferralCode(): string {
+  return `LEC${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+export function getUserByReferralCode(code: string): DbUser | null {
+  const normalized = code.trim().toUpperCase();
+  if (!normalized) return null;
+  const row = db
+    .prepare(`SELECT ${USER_SELECT_FIELDS} FROM users WHERE UPPER(referral_code) = ?`)
+    .get(normalized) as DbUser | undefined;
+  return row ?? null;
+}
 
 export function createUser(
   email: string,
   name: string,
   phone: string,
   password: string,
-  accountType: AccountType = 'personal'
+  accountType: AccountType = 'personal',
+  referralCodeInput?: string
 ): DbUser {
   const normalizedEmail = email.trim().toLowerCase();
   const normalizedPhone = phone.trim();
   const passwordHash = hashPassword(password);
   const now = new Date().toISOString();
+  const myReferralCode = generateReferralCode();
+  const referrer = referralCodeInput ? getUserByReferralCode(referralCodeInput) : null;
+
   const stmt = db.prepare(`
-    INSERT INTO users (email, name, phone, account_type, password_hash, membership_status, token_balance, overage_seconds, total_used_seconds, created_at)
-    VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, 0, ?)
+    INSERT INTO users (
+      email, name, phone, account_type, password_hash, membership_status,
+      token_balance, overage_seconds, total_used_seconds,
+      referral_code, referred_by_user_id, referral_count, referral_bonus_tokens, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, 0, ?, ?, 0, 0, ?)
   `);
-  const result = stmt.run(normalizedEmail, name.trim(), normalizedPhone, accountType, passwordHash, now);
+  const result = stmt.run(
+    normalizedEmail,
+    name.trim(),
+    normalizedPhone,
+    accountType,
+    passwordHash,
+    myReferralCode,
+    referrer ? referrer.id : null,
+    now
+  );
   return getUserById(Number(result.lastInsertRowid))!;
 }
 
@@ -176,6 +216,10 @@ export function authenticateUser(email: string, password: string): DbUser | null
     token_balance: row.token_balance ?? 0,
     overage_seconds: row.overage_seconds ?? 0,
     total_used_seconds: row.total_used_seconds ?? 0,
+    referral_code: row.referral_code || `LEC${String(row.id).padStart(5, '0')}`,
+    referred_by_user_id: row.referred_by_user_id ?? null,
+    referral_count: row.referral_count ?? 0,
+    referral_bonus_tokens: row.referral_bonus_tokens ?? 0,
     paid_at: row.paid_at,
     created_at: row.created_at,
   };
@@ -185,7 +229,13 @@ export function getUserById(id: number): DbUser | null {
   const row = db
     .prepare(`SELECT ${USER_SELECT_FIELDS} FROM users WHERE id = ?`)
     .get(id) as DbUser | undefined;
-  return row ?? null;
+  if (!row) return null;
+  if (!row.referral_code) {
+    const code = generateReferralCode();
+    db.prepare(`UPDATE users SET referral_code = ? WHERE id = ?`).run(code, row.id);
+    row.referral_code = code;
+  }
+  return row;
 }
 
 export function updateUserAccountType(userId: number, accountType: AccountType): DbUser {
@@ -208,7 +258,9 @@ export function getUserBySessionToken(token: string | undefined): DbUser | null 
   const row = db
     .prepare(
       `SELECT u.id, u.email, u.name, u.phone, u.account_type, u.membership_status, u.plan_id,
-              u.token_balance, u.overage_seconds, u.total_used_seconds, u.paid_at, u.created_at, s.expires_at
+              u.token_balance, u.overage_seconds, u.total_used_seconds,
+              u.referral_code, u.referred_by_user_id, u.referral_count, u.referral_bonus_tokens,
+              u.paid_at, u.created_at, s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token = ?`
@@ -219,6 +271,12 @@ export function getUserBySessionToken(token: string | undefined): DbUser | null 
   if (new Date(row.expires_at).getTime() < Date.now()) {
     deleteSession(token);
     return null;
+  }
+
+  let referralCode = row.referral_code;
+  if (!referralCode) {
+    referralCode = generateReferralCode();
+    db.prepare(`UPDATE users SET referral_code = ? WHERE id = ?`).run(referralCode, row.id);
   }
 
   return {
@@ -232,6 +290,10 @@ export function getUserBySessionToken(token: string | undefined): DbUser | null 
     token_balance: row.token_balance ?? 0,
     overage_seconds: row.overage_seconds ?? 0,
     total_used_seconds: row.total_used_seconds ?? 0,
+    referral_code: referralCode,
+    referred_by_user_id: row.referred_by_user_id ?? null,
+    referral_count: row.referral_count ?? 0,
+    referral_bonus_tokens: row.referral_bonus_tokens ?? 0,
     paid_at: row.paid_at,
     created_at: row.created_at,
   };
@@ -289,6 +351,8 @@ export function markOrderPaid(params: {
   if (!order) {
     throw new Error('주문을 찾을 수 없습니다.');
   }
+  const existingUser = getUserById(order.user_id);
+  const isFirstPaidActivation = existingUser?.membership_status !== 'active';
 
   db.prepare(
     `UPDATE orders
@@ -314,6 +378,23 @@ export function markOrderPaid(params: {
            paid_at = ?
        WHERE id = ?`
     ).run(order.plan_id, order.tokens_granted ?? 0, now, order.user_id);
+  }
+
+  // Referral reward on first paid activation: +5 tokens to referrer, +3 welcome tokens to new user
+  if (isFirstPaidActivation && existingUser?.referred_by_user_id && existingUser.referred_by_user_id !== existingUser.id) {
+    db.prepare(
+      `UPDATE users
+       SET token_balance = COALESCE(token_balance, 0) + 5,
+           referral_count = COALESCE(referral_count, 0) + 1,
+           referral_bonus_tokens = COALESCE(referral_bonus_tokens, 0) + 5
+       WHERE id = ?`
+    ).run(existingUser.referred_by_user_id);
+
+    db.prepare(
+      `UPDATE users
+       SET token_balance = COALESCE(token_balance, 0) + 3
+       WHERE id = ?`
+    ).run(existingUser.id);
   }
 
   return {

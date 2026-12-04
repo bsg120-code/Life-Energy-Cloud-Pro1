@@ -140,6 +140,14 @@ export default function App() {
       .catch(() => {});
 
     const params = new URLSearchParams(window.location.search);
+    const refParam = params.get('ref');
+    if (refParam && refParam.trim()) {
+      try {
+        window.localStorage.setItem('lec_pro_ref', refParam.trim().toUpperCase());
+      } catch {
+        // ignore storage errors
+      }
+    }
     const paymentStatus = params.get('paymentStatus');
     if (paymentStatus === 'success') {
       const paymentKey = params.get('paymentKey');
@@ -616,15 +624,49 @@ export default function App() {
 
   const handleShareInstallLink = useCallback(async () => {
     sounds.playTap();
-    const result = await shareInstallLink();
-    if (result === 'shared') {
-      showToast('🔗 앱 설치 링크 공유를 완료했습니다.', 'success');
-    } else if (result === 'copied') {
-      showToast('🔗 설치 링크가 복사되었습니다! 공유하면 바로 앱을 설치할 수 있습니다.', 'success');
-    } else {
-      showToast('⚠️ 링크 공유가 취소되었거나 복사에 실패했습니다.', 'warning');
+    try {
+      const statusResp = await fetch('/api/deployment/status');
+      if (statusResp.ok) {
+        const statusData = await statusResp.json();
+        if (!statusData.canDeploy) {
+          showToast(
+            '🔒 서버 주소를 배포하려면 먼저 개발자(20%)·배포자(80%) 결제 계좌를 등록해 주세요!',
+            'warning'
+          );
+          setShowAuthPayment(true);
+          return;
+        }
+      }
+    } catch {
+      // ignore network error
     }
-  }, [shareInstallLink, showToast]);
+
+    const base = window.location.origin;
+    const shareTarget = authUser?.referral_code
+      ? `${base}/?ref=${encodeURIComponent(authUser.referral_code)}`
+      : getShareInstallUrl();
+
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: 'Life Energy Cloud Pro',
+          text: '회원가입 전 3회 무료 체험이 가능한 Life Energy Cloud Pro 서버 링크입니다.',
+          url: shareTarget,
+        });
+        showToast('🚀 서버 배포 주소를 공유했습니다.', 'success');
+        return;
+      }
+      await navigator.clipboard.writeText(shareTarget);
+      showToast('🚀 서버 배포 주소가 복사되었습니다! 바로 공유하세요.', 'success');
+    } catch {
+      const result = await shareInstallLink();
+      if (result === 'copied') {
+        showToast('🔗 설치 링크가 복사되었습니다!', 'success');
+      } else {
+        showToast(`서버 주소: ${shareTarget}`, 'info');
+      }
+    }
+  }, [authUser, getShareInstallUrl, shareInstallLink, showToast]);
 
   const handleNativeInstall = useCallback(async (): Promise<boolean> => {
     const accepted = await triggerNativeInstall();
