@@ -8,9 +8,9 @@ export type PlanId =
   | 'enterprise_business'
   | 'enterprise_scale'
   | 'overage_settlement'
-  | 'time_pack_30m'
-  | 'time_pack_60m'
-  | 'time_pack_180m';
+  | 'token_pack_10'
+  | 'token_pack_30'
+  | 'token_pack_100';
 
 export interface PricingPlan {
   id: PlanId;
@@ -25,43 +25,57 @@ export interface PricingPlan {
   recommended?: boolean;
 }
 
-export const OVERAGE_RATE_KRW_PER_MIN: Record<AccountType, number> = {
-  personal: 100, // 개인용 토큰 소진 후 분당 100원
-  enterprise: 80, // 기업용 토큰 소진 후 분당 80원 (20% 할인)
+/**
+ * 타이머 설정 시간에 따른 필요 토큰 계산:
+ * - 1시간 미만(< 3600초): 30분당 1토큰 (올림, 최소 1토큰)
+ * - 1시간 이상(>= 3600초): 1시간당 1토큰 (올림)
+ */
+export function calculateRequiredTokens(durationSeconds: number, isContinuous = false): number {
+  if (isContinuous) return 1;
+  const sec = Math.max(1, Math.floor(durationSeconds));
+  if (sec < 3600) {
+    return Math.max(1, Math.ceil(sec / 1800));
+  }
+  return Math.ceil(sec / 3600);
+}
+
+export const OVERAGE_TOKEN_PRICE_KRW: Record<AccountType, number> = {
+  personal: 500, // 개인용 토큰 소진 시 추가 1토큰당 500원
+  enterprise: 400, // 기업용 토큰 소진 시 추가 1토큰당 400원 (20% 할인)
 };
 
 export const PRICING_PLANS: Record<
-  Exclude<PlanId, 'overage_settlement' | 'time_pack_30m' | 'time_pack_60m' | 'time_pack_180m'>,
+  Exclude<PlanId, 'overage_settlement' | 'token_pack_10' | 'token_pack_30' | 'token_pack_100'>,
   PricingPlan
 > = {
   personal_basic: {
     id: 'personal_basic',
     category: 'personal',
     name: '개인 베이직 (입회비)',
-    badge: '필수 가입비 · 100토큰',
+    badge: '필수 가입비 · 20토큰',
     priceKrw: 10000,
-    tokens: 100,
-    billingLabel: '10,000원 (100분 상당)',
-    summary: '회원가입비 1만원으로 정회원 활성화 및 기본 100토큰(100분)을 지급합니다.',
+    tokens: 20,
+    billingLabel: '10,000원 (토큰당 500원)',
+    summary: '회원가입비 1만원으로 정회원 활성화 및 20토큰을 지급합니다.',
     features: [
-      '100 토큰 지급 (1분 = 1토큰)',
+      '20 토큰 지급 (30분 미만 1토큰 / 1시간당 1토큰)',
       '7종 에너지 타이머 & 실시간 파형',
-      '토큰 소진 후 분당 100원 추가 결제',
+      '토큰 소진 후 추가 1토큰당 500원',
     ],
   },
   personal_pro: {
     id: 'personal_pro',
     category: 'personal',
     name: '개인 프로 스타터',
-    badge: '개인 추천 · 350토큰',
+    badge: '개인 추천 · 70토큰',
     priceKrw: 29000,
-    tokens: 350,
-    billingLabel: '29,000원 (350분 · 보너스 포함)',
-    summary: '가입비 + 프로 이용권 통합 패키지로 350토큰(약 5.8시간)을 제공합니다.',
+    tokens: 70,
+    billingLabel: '29,000원 (토큰당 약 414원)',
+    summary: '가입비 + 프로 이용권 패키지로 70토큰(보너스 포함)을 제공합니다.',
     features: [
-      '350 토큰 지급 (토큰당 약 83원)',
+      '70 토큰 지급 (최대 70시간 상당)',
       'Gemini AI 코치 & 양자 수신 세션',
-      '토큰 소진 후 분당 100원 추가 결제',
+      '토큰 소진 후 추가 1토큰당 500원',
     ],
     recommended: true,
   },
@@ -69,13 +83,13 @@ export const PRICING_PLANS: Record<
     id: 'personal_master',
     category: 'personal',
     name: '개인 마스터 연간권',
-    badge: '가입비 면제 · 2,000토큰',
+    badge: '가입비 면제 · 400토큰',
     priceKrw: 149000,
-    tokens: 2000,
-    billingLabel: '149,000원 (2,000분 · 약 33시간)',
+    tokens: 400,
+    billingLabel: '149,000원 (토큰당 약 372원)',
     summary: '장기 사용자를 위한 대용량 토큰팩으로 가입비 1만원 면제 혜택이 적용됩니다.',
     features: [
-      '2,000 토큰 지급 (토큰당 약 74원)',
+      '400 토큰 지급 (최대 400시간 상당)',
       '가입비 10,000원 전액 면제',
       '우선 기능 업데이트 & 클라우드 기록',
     ],
@@ -84,14 +98,14 @@ export const PRICING_PLANS: Record<
     id: 'enterprise_starter',
     category: 'enterprise',
     name: '기업 스타터 (1~5인 팀)',
-    badge: '소규모 팀 · 1,500토큰',
+    badge: '소규모 팀 · 300토큰',
     priceKrw: 99000,
-    tokens: 1500,
-    billingLabel: '99,000원 (1,500분 · 25시간)',
+    tokens: 300,
+    billingLabel: '99,000원 (토큰당 330원)',
     summary: '소규모 웰니스 센터·스튜디오·팀 도입에 적합한 기업용 시작 플랜입니다.',
     features: [
-      '1,500 토큰 지급 (토큰당 66원)',
-      '기업 전용 초과 단가 (분당 80원)',
+      '300 토큰 지급 (토큰당 330원)',
+      '기업 전용 추가 단가 (토큰당 400원)',
       '세금계산서·지출증빙용 영수증 지원',
     ],
   },
@@ -99,15 +113,15 @@ export const PRICING_PLANS: Record<
     id: 'enterprise_business',
     category: 'enterprise',
     name: '기업 비즈니스 (추천)',
-    badge: '기업 추천 · 5,000토큰',
+    badge: '기업 추천 · 1,000토큰',
     priceKrw: 290000,
-    tokens: 5000,
-    billingLabel: '290,000원 (5,000분 · 83시간)',
+    tokens: 1000,
+    billingLabel: '290,000원 (토큰당 290원)',
     summary: '다수 고객·직원이 상시 가동하는 매장 및 기업용 주력 토큰 패키지입니다.',
     features: [
-      '5,000 토큰 지급 (토큰당 58원 · 42% 할인)',
+      '1,000 토큰 지급 (토큰당 290원 · 42% 할인)',
       'AI 코치·상세 리포트 무제한 연동',
-      '토큰 소진 후 기업 할인가 분당 80원',
+      '토큰 소진 후 기업 할인가 토큰당 400원',
     ],
     recommended: true,
   },
@@ -115,48 +129,44 @@ export const PRICING_PLANS: Record<
     id: 'enterprise_scale',
     category: 'enterprise',
     name: '기업 엔터프라이즈',
-    badge: '대용량 · 15,000토큰',
+    badge: '대용량 · 3,000토큰',
     priceKrw: 790000,
-    tokens: 15000,
-    billingLabel: '790,000원 (15,000분 · 250시간)',
+    tokens: 3000,
+    billingLabel: '790,000원 (토큰당 약 263원)',
     summary: '대형 센터·법인·지점 통합 운영을 위한 최고 효율 대용량 토큰 플랜입니다.',
     features: [
-      '15,000 토큰 지급 (토큰당 약 52원)',
-      '기업 전용 초과 단가 (분당 80원)',
+      '3,000 토큰 지급 (토큰당 약 263원)',
+      '기업 전용 추가 단가 (토큰당 400원)',
       '전담 기술 지원 및 커스텀 설정',
     ],
   },
 };
 
-export interface TimeTopupPack {
-  id: 'time_pack_30m' | 'time_pack_60m' | 'time_pack_180m';
+export interface TokenTopupPack {
+  id: 'token_pack_10' | 'token_pack_30' | 'token_pack_100';
   name: string;
-  minutes: number;
   tokens: number;
   priceKrw: Record<AccountType, number>;
 }
 
-export const TIME_TOPUP_PACKS: TimeTopupPack[] = [
+export const TOKEN_TOPUP_PACKS: TokenTopupPack[] = [
   {
-    id: 'time_pack_30m',
-    name: '추가 사용시간 30분 충전 (30토큰)',
-    minutes: 30,
+    id: 'token_pack_10',
+    name: '추가 토큰 10개 충전',
+    tokens: 10,
+    priceKrw: { personal: 5000, enterprise: 4000 },
+  },
+  {
+    id: 'token_pack_30',
+    name: '추가 토큰 30개 충전',
     tokens: 30,
-    priceKrw: { personal: 3000, enterprise: 2400 },
+    priceKrw: { personal: 13500, enterprise: 10800 },
   },
   {
-    id: 'time_pack_60m',
-    name: '추가 사용시간 60분 충전 (60토큰)',
-    minutes: 60,
-    tokens: 60,
-    priceKrw: { personal: 6000, enterprise: 4800 },
-  },
-  {
-    id: 'time_pack_180m',
-    name: '추가 사용시간 180분 충전 (180토큰)',
-    minutes: 180,
-    tokens: 180,
-    priceKrw: { personal: 15000, enterprise: 12000 },
+    id: 'token_pack_100',
+    name: '추가 토큰 100개 충전',
+    tokens: 100,
+    priceKrw: { personal: 40000, enterprise: 32000 },
   },
 ];
 

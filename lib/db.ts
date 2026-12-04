@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AccountType } from './plans.ts';
+import { AccountType, calculateRequiredTokens } from './plans.ts';
 
 export interface DbUser {
   id: number;
@@ -285,12 +285,14 @@ export function markOrderPaid(params: {
   ).run(params.paymentKey, params.method, params.receiptUrl, now, params.orderId);
 
   if (order.plan_id === 'overage_settlement') {
-    // Clear accumulated overage seconds when settled
     db.prepare(
       `UPDATE users
-       SET membership_status = 'active', overage_seconds = 0, paid_at = ?
+       SET membership_status = 'active',
+           token_balance = COALESCE(token_balance, 0) + ?,
+           overage_seconds = 0,
+           paid_at = ?
        WHERE id = ?`
-    ).run(now, order.user_id);
+    ).run(order.tokens_granted ?? 0, now, order.user_id);
   } else {
     db.prepare(
       `UPDATE users
@@ -309,46 +311,44 @@ export function markOrderPaid(params: {
 }
 
 /**
- * Consumes usage seconds from the user's token balance (1 token = 60 seconds).
- * When tokens reach 0, additional seconds accumulate in overage_seconds.
+ * Deducts tokens upfront when starting a timer based on its configured duration:
+ * - Under 1 hour (< 3600s): 1 token per 30 minutes
+ * - 1 hour or more (>= 3600s): 1 token per 1 hour
  */
-export function consumeUsageSeconds(userId: number, seconds: number): DbUser {
+export function deductTimerTokens(
+  userId: number,
+  durationSeconds: number,
+  isContinuous = false
+): { ok: boolean; user: DbUser; requiredTokens: number; shortageTokens: number } {
   const user = getUserById(userId);
   if (!user) throw new Error('사용자를 찾을 수 없습니다.');
 
-  const safeSeconds = Math.max(0, Math.min(3600, Math.floor(seconds)));
-  if (safeSeconds === 0) return user;
+  const requiredTokens = calculateRequiredTokens(durationSeconds, isContinuous);
+  const currentBalance = user.token_balance ?? 0;
 
-  const prevTotal = user.total_used_seconds ?? 0;
-  const newTotal = prevTotal + safeSeconds;
-
-  // Calculate how many whole minutes crossed in this interval (1 token per minute)
-  const prevMinutes = Math.floor(prevTotal / 60);
-  const newMinutes = Math.floor(newTotal / 60);
-  const elapsedWholeMinutes = Math.max(0, newMinutes - prevMinutes);
-
-  let tokenBalance = user.token_balance ?? 0;
-  let overageSeconds = user.overage_seconds ?? 0;
-
-  if (tokenBalance > 0) {
-    if (elapsedWholeMinutes > 0) {
-      if (tokenBalance >= elapsedWholeMinutes) {
-        tokenBalance -= elapsedWholeMinutes;
-      } else {
-        const uncoveredMinutes = elapsedWholeMinutes - tokenBalance;
-        tokenBalance = 0;
-        overageSeconds += uncoveredMinutes * 60;
-      }
-    }
-  } else {
-    overageSeconds += safeSeconds;
+  if (currentBalance < requiredTokens) {
+    return {
+      ok: false,
+      user,
+      requiredTokens,
+      shortageTokens: requiredTokens - currentBalance,
+    };
   }
+
+  const newBalance = currentBalance - requiredTokens;
+  const addedSeconds = isContinuous ? 1800 : Math.max(0, Math.floor(durationSeconds));
+  const newTotalUsed = (user.total_used_seconds ?? 0) + addedSeconds;
 
   db.prepare(
     `UPDATE users
-     SET token_balance = ?, overage_seconds = ?, total_used_seconds = ?
+     SET token_balance = ?, total_used_seconds = ?
      WHERE id = ?`
-  ).run(tokenBalance, overageSeconds, newTotal, userId);
+  ).run(newBalance, newTotalUsed, userId);
 
-  return getUserById(userId)!;
+  return {
+    ok: true,
+    user: getUserById(userId)!,
+    requiredTokens,
+    shortageTokens: 0,
+  };
 }

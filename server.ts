@@ -7,18 +7,18 @@ import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   AccountType,
-  OVERAGE_RATE_KRW_PER_MIN,
+  OVERAGE_TOKEN_PRICE_KRW,
   PRICING_PLANS,
   PRICING_PLAN_LIST,
   PlanId,
-  TIME_TOPUP_PACKS,
+  TOKEN_TOPUP_PACKS,
 } from './lib/plans.ts';
 import {
   authenticateUser,
-  consumeUsageSeconds,
   createOrder,
   createSession,
   createUser,
+  deductTimerTokens,
   deleteSession,
   getOrderById,
   getOrdersByUserId,
@@ -119,8 +119,8 @@ async function startServer() {
   app.get('/api/plans', (_req, res) => {
     res.json({
       plans: PRICING_PLAN_LIST,
-      topupPacks: TIME_TOPUP_PACKS,
-      overageRates: OVERAGE_RATE_KRW_PER_MIN,
+      topupPacks: TOKEN_TOPUP_PACKS,
+      overageRates: OVERAGE_TOKEN_PRICE_KRW,
       tossClientKey: isTossConfigured ? TOSS_CLIENT_KEY : null,
       mode: isTossConfigured ? 'test' : 'mock',
     });
@@ -222,27 +222,39 @@ async function startServer() {
     res.json({ user: updated });
   });
 
-  // Usage: Consume tokens based on active usage seconds (1 token = 60s)
-  app.post('/api/usage/consume', (req, res) => {
+  // Usage: Deduct tokens when starting a timer
+  // < 1 hour (< 3600s): 1 token per 30 min | >= 1 hour (>= 3600s): 1 token per 1 hour
+  app.post('/api/usage/start-timer', (req, res) => {
     const cookies = parseCookies(req);
     const user = getUserBySessionToken(cookies[SESSION_COOKIE]);
     if (!user) {
       res.status(401).json({ error: '로그인이 필요합니다.' });
       return;
     }
-    const seconds = Number(req.body?.seconds ?? 0);
-    if (!Number.isFinite(seconds) || seconds < 0) {
-      res.status(400).json({ error: '유효하지 않은 사용 시간입니다.' });
+
+    const durationSeconds = Number(req.body?.durationSeconds ?? 0);
+    const isContinuous = Boolean(req.body?.isContinuous);
+    const result = deductTimerTokens(user.id, durationSeconds, isContinuous);
+
+    if (!result.ok) {
+      const rate = OVERAGE_TOKEN_PRICE_KRW[user.account_type];
+      const billableTokens = Math.max(2, result.shortageTokens);
+      const additionalAmountKrw = Math.max(1000, billableTokens * rate);
+      res.status(402).json({
+        ok: false,
+        error: `필요 토큰(${result.requiredTokens}토큰)보다 보유 토큰(${user.token_balance}토큰)이 부족합니다.`,
+        user: result.user,
+        requiredTokens: result.requiredTokens,
+        shortageTokens: result.shortageTokens,
+        additionalAmountKrw,
+      });
       return;
     }
-    const updated = consumeUsageSeconds(user.id, seconds);
-    const rate = OVERAGE_RATE_KRW_PER_MIN[updated.account_type];
-    const overageMinutes = Math.ceil((updated.overage_seconds ?? 0) / 60);
-    const overageAmountKrw = overageMinutes > 0 ? Math.max(1000, overageMinutes * rate) : 0;
+
     res.json({
-      user: updated,
-      tokensExhausted: updated.token_balance <= 0,
-      overageAmountKrw,
+      ok: true,
+      user: result.user,
+      requiredTokens: result.requiredTokens,
     });
   });
 
@@ -269,15 +281,16 @@ async function startServer() {
     let tokensGranted = 0;
 
     if (planId === 'overage_settlement') {
-      const overageMins = Math.max(1, Math.ceil((effectiveUser.overage_seconds ?? 0) / 60));
-      const rate = OVERAGE_RATE_KRW_PER_MIN[effectiveUser.account_type];
-      amount = Math.max(1000, overageMins * rate);
-      orderName = `초과 사용시간 정산 (${overageMins}분 · ${
+      const rawShortage = Number(req.body?.shortageTokens ?? 2);
+      const tokensToGrant = Math.max(2, Math.min(500, Math.ceil(rawShortage)));
+      const rate = OVERAGE_TOKEN_PRICE_KRW[effectiveUser.account_type];
+      amount = Math.max(1000, tokensToGrant * rate);
+      orderName = `부족 토큰 추가 결제 (${tokensToGrant}토큰 · ${
         effectiveUser.account_type === 'enterprise' ? '기업용' : '개인용'
       })`;
-      tokensGranted = 0;
+      tokensGranted = tokensToGrant;
     } else {
-      const topup = TIME_TOPUP_PACKS.find((p) => p.id === planId);
+      const topup = TOKEN_TOPUP_PACKS.find((p) => p.id === planId);
       if (topup) {
         amount = topup.priceKrw[effectiveUser.account_type];
         orderName = `${topup.name} (${

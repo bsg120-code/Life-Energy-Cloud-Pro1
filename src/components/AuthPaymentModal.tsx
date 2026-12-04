@@ -47,7 +47,6 @@ export interface PlanItem {
 export interface TopupPackItem {
   id: string;
   name: string;
-  minutes: number;
   tokens: number;
   priceKrw: Record<AccountType, number>;
 }
@@ -89,8 +88,8 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
   const [plans, setPlans] = useState<PlanItem[]>([]);
   const [topupPacks, setTopupPacks] = useState<TopupPackItem[]>([]);
   const [overageRates, setOverageRates] = useState<Record<AccountType, number>>({
-    personal: 100,
-    enterprise: 80,
+    personal: 500,
+    enterprise: 400,
   });
   const [selectedPlanId, setSelectedPlanId] = useState<string>('personal_basic');
   const [tossMode, setTossMode] = useState<'test' | 'mock'>('mock');
@@ -319,8 +318,8 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
               {tossMode === 'test'
-                ? '토스페이먼츠 테스트 모드 • 1분 = 1토큰 차감, 소진 시 사용시간 추가 결제'
-                : '모의 테스트 결제 모드 • 1분 = 1토큰 차감, 소진 시 사용시간 추가 결제'}
+                ? '토스페이먼츠 테스트 • 1시간 미만 30분당 1토큰 / 1시간 이상 시간당 1토큰'
+                : '모의 테스트 결제 • 1시간 미만 30분당 1토큰 / 1시간 이상 시간당 1토큰'}
             </p>
           </div>
           <button
@@ -352,7 +351,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              👤 개인용 (1만원~ · 분당 100원)
+              👤 개인용 (1만원~ · 토큰당 500원)
             </button>
             <button
               type="button"
@@ -363,7 +362,7 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              🏢 기업용 (9.9만원~ · 분당 80원)
+              🏢 기업용 (9.9만원~ · 토큰당 400원)
             </button>
           </div>
         </div>
@@ -545,24 +544,21 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
             {user.membership_status === 'active' && (user.token_balance ?? 0) <= 0 && (
               <div className="rounded-xl bg-rose-500/15 border border-rose-400/50 p-3 space-y-2">
                 <div className="text-xs font-extrabold text-rose-200">
-                  ⚠️ 보유 토큰이 모두 소진되었습니다!
+                  ⚠️ 보유 토큰이 부족하거나 모두 소진되었습니다!
                 </div>
                 <p className="text-[11px] text-rose-100/90">
-                  사용시간에 따라 분당{' '}
-                  <strong>{overageRate.toLocaleString('ko-KR')}원</strong>
-                  ({accountType === 'enterprise' ? '기업용 할인가' : '개인용'})이 적용됩니다.
-                  아래 추가 시간 충전 또는 초과 사용 정산 결제를 진행해 주세요.
+                  1시간 미만은 30분당 1토큰, 1시간 이상은 1시간당 1토큰이 차감됩니다.
+                  추가 토큰 1개당 <strong>{overageRate.toLocaleString('ko-KR')}원</strong>
+                  ({accountType === 'enterprise' ? '기업용 할인가' : '개인용'})으로 바로 충전해 계속 이용하세요.
                 </p>
-                {overageMinutes > 0 && (
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => void handleStartPayment('overage_settlement')}
-                    className="w-full py-2 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-400 transition cursor-pointer"
-                  >
-                    초과 사용시간 {overageMinutes}분 정산하기 ({overageAmountKrw.toLocaleString('ko-KR')}원)
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleStartPayment('overage_settlement')}
+                  className="w-full py-2 rounded-lg bg-rose-500 text-white text-xs font-extrabold hover:bg-rose-400 transition cursor-pointer"
+                >
+                  긴급 2토큰 추가 결제하기 ({Math.max(1000, 2 * overageRate).toLocaleString('ko-KR')}원)
+                </button>
               </div>
             )}
 
@@ -665,11 +661,11 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                   })}
                 </div>
 
-                {/* Usage-based Extra Time Top-ups */}
+                {/* Usage-based Extra Token Top-ups */}
                 {topupPacks.length > 0 && (
                   <div className="space-y-1.5 pt-1">
                     <div className="text-[11px] font-bold text-slate-300">
-                      ⏱️ 토큰 소진 시 사용시간별 추가 충전 (분당 {overageRate}원)
+                      ⏱️ 토큰 소진 시 추가 토큰 충전 (1토큰당 {overageRate}원 · 30분/1시간 기준)
                     </div>
                     <div className="grid grid-cols-3 gap-2">
                       {topupPacks.map((pack) => {
@@ -686,9 +682,9 @@ export const AuthPaymentModal: React.FC<AuthPaymentModalProps> = ({
                                 : 'bg-black/35 border-white/10 text-slate-300 hover:border-white/25'
                             }`}
                           >
-                            <div className="text-xs font-extrabold">+{pack.minutes}분</div>
+                            <div className="text-xs font-extrabold">+{pack.tokens}토큰</div>
                             <div className="text-[10px] text-cyan-300 font-bold">
-                              {pack.tokens}토큰
+                              최대 {pack.tokens}시간
                             </div>
                             <div className="text-[11px] font-bold text-white mt-0.5 tabular-nums">
                               {packPrice.toLocaleString('ko-KR')}원

@@ -317,67 +317,63 @@ export default function App() {
     };
   }, [Boolean(activeSource), applyDeltaSeconds]);
 
-  // Consume tokens (1 token = 60s) from server while timer is active for signed-in active members
-  useEffect(() => {
-    if (!activeSource || authUser?.membership_status !== 'active') return;
-
-    const timerId = window.setInterval(() => {
-      fetch('/api/usage/consume', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ seconds: 15 }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (!data || !data.user) return;
-          setAuthUser(data.user);
-          if (data.tokensExhausted) {
-            setSources((prev) => prev.map((s) => ({ ...s, active: false })));
+  const startActiveTimerForUser = useCallback(
+    async (target: EnergySource): Promise<boolean> => {
+      if (authUser?.membership_status === 'active') {
+        try {
+          const resp = await fetch('/api/usage/start-timer', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              durationSeconds: target.isContinuous ? 0 : target.remainingSeconds,
+              isContinuous: Boolean(target.isContinuous),
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            if (data.user) setAuthUser(data.user);
+            sounds.playTap();
             showToast(
-              '🪙 보유 토큰이 모두 소진되었습니다. 사용시간에 따른 추가 결제를 진행해 주세요!',
+              data.error || '🪙 보유 토큰이 부족합니다. 추가 결제를 진행해 주세요!',
               'warning'
             );
             setShowAuthPayment(true);
+            return false;
           }
-        })
-        .catch(() => {});
-    }, 15000);
+          if (data.user) setAuthUser(data.user);
+          showToast(
+            `🪙 ${data.requiredTokens}토큰 차감 후 가동 시작 (남은 토큰: ${data.user.token_balance}개)`,
+            'info'
+          );
+          return true;
+        } catch {
+          showToast('서버와 통신할 수 없어 토큰을 확인하지 못했습니다.', 'warning');
+          return false;
+        }
+      }
 
-    return () => window.clearInterval(timerId);
-  }, [Boolean(activeSource), authUser?.id, authUser?.membership_status, showToast]);
-
-  const consumeTrialOrRequireMembership = useCallback((): boolean => {
-    if (authUser?.membership_status === 'active') {
-      if ((authUser.token_balance ?? 0) <= 0) {
+      if (trialCount >= TRIAL_LIMIT) {
         sounds.playTap();
-        showToast(
-          '🪙 보유 토큰이 모두 소진되었습니다. 사용시간에 따른 추가 결제를 진행해 주세요!',
-          'warning'
-        );
+        showToast('무료 체험 2회가 완료되었습니다. 회원가입(가입비 1만원) 후 계속 이용해 주세요!', 'warning');
         setShowAuthPayment(true);
         return false;
       }
+
+      const nextCount = trialCount + 1;
+      setTrialCount(nextCount);
+      try {
+        window.localStorage.setItem('lec_pro_trial_count', String(nextCount));
+      } catch {
+        // ignore storage errors
+      }
+      showToast(
+        `🎁 무료 체험 ${nextCount}/${TRIAL_LIMIT}회 시작! (체험 후 회원가입·원화결제 시 무제한)`,
+        'info'
+      );
       return true;
-    }
-    if (trialCount >= TRIAL_LIMIT) {
-      sounds.playTap();
-      showToast('무료 체험 2회가 완료되었습니다. 회원가입(가입비 1만원) 후 계속 이용해 주세요!', 'warning');
-      setShowAuthPayment(true);
-      return false;
-    }
-    const nextCount = trialCount + 1;
-    setTrialCount(nextCount);
-    try {
-      window.localStorage.setItem('lec_pro_trial_count', String(nextCount));
-    } catch {
-      // ignore storage errors
-    }
-    showToast(
-      `🎁 무료 체험 ${nextCount}/${TRIAL_LIMIT}회 시작! (체험 후 회원가입·원화결제 시 무제한)`,
-      'info'
-    );
-    return true;
-  }, [authUser, trialCount, showToast]);
+    },
+    [authUser, trialCount, showToast]
+  );
 
   // Exclusive 1-active-only source toggle
   const handleToggleSource = useCallback(
@@ -386,34 +382,35 @@ export default function App() {
       if (!target) return;
 
       const willTurnOn = !target.active;
-      if (willTurnOn && !consumeTrialOrRequireMembership()) {
-        return;
-      }
-      sounds.playToggle(willTurnOn);
-
       if (willTurnOn) {
-        ensureNotificationPermission();
-        setLastCandidateId(id);
-        setSources((prev) =>
-          prev.map((src) => {
-            if (src.id === id) {
-              // If countdown reached 0 previously, restore initialSeconds before starting
-              const restoredRemaining =
-                !src.isContinuous && src.remainingSeconds <= 0
-                  ? src.initialSeconds
-                  : src.remainingSeconds;
-              return { ...src, active: true, remainingSeconds: restoredRemaining };
-            }
-            return { ...src, active: false };
-          })
-        );
+        const restoredRemaining =
+          !target.isContinuous && target.remainingSeconds <= 0
+            ? target.initialSeconds
+            : target.remainingSeconds;
+        const effectiveTarget = { ...target, remainingSeconds: restoredRemaining };
+
+        void startActiveTimerForUser(effectiveTarget).then((allowed) => {
+          if (!allowed) return;
+          sounds.playToggle(true);
+          ensureNotificationPermission();
+          setLastCandidateId(id);
+          setSources((prev) =>
+            prev.map((src) => {
+              if (src.id === id) {
+                return { ...src, active: true, remainingSeconds: restoredRemaining };
+              }
+              return { ...src, active: false };
+            })
+          );
+        });
       } else {
+        sounds.playToggle(false);
         setSources((prev) =>
           prev.map((src) => (src.id === id ? { ...src, active: false } : src))
         );
       }
     },
-    [ensureNotificationPermission, consumeTrialOrRequireMembership]
+    [ensureNotificationPermission, startActiveTimerForUser]
   );
 
   const handleStopSource = useCallback((id: string) => {
@@ -508,15 +505,15 @@ export default function App() {
             sourcesRef.current[0];
 
           if (candidate) {
-            if (!consumeTrialOrRequireMembership()) {
-              return;
-            }
-            sounds.playToggle(true);
-            ensureNotificationPermission();
-            setLastCandidateId(candidate.id);
-            setSources((prev) =>
-              prev.map((s) => ({ ...s, active: s.id === candidate.id }))
-            );
+            void startActiveTimerForUser(candidate).then((allowed) => {
+              if (!allowed) return;
+              sounds.playToggle(true);
+              ensureNotificationPermission();
+              setLastCandidateId(candidate.id);
+              setSources((prev) =>
+                prev.map((s) => ({ ...s, active: s.id === candidate.id }))
+              );
+            });
           }
         }
       } else if (action === 'stop') {
@@ -535,7 +532,7 @@ export default function App() {
         showToast('↺ 모든 타이머가 초기 설정 시간으로 리셋되었습니다.', 'info');
       }
     },
-    [activeSource, lastCandidateId, consumeTrialOrRequireMembership, ensureNotificationPermission, showToast]
+    [activeSource, lastCandidateId, startActiveTimerForUser, ensureNotificationPermission, showToast]
   );
 
   // Connect Media Session action handlers to live timer controls
