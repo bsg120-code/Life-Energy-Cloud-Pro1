@@ -62,13 +62,19 @@ export default function App() {
       : 'mockup'
   );
   const [activeTab, setActiveTab] = useState<ScreenTab>('timer');
-  const [isLocked, setIsLocked] = useState<boolean>(true);
+  const [isLocked, setIsLocked] = useState<boolean>(false);
   const [showPinSettings, setShowPinSettings] = useState<boolean>(false);
   const [showInstallGuide, setShowInstallGuide] = useState<boolean>(false);
   const [showAiAdvisor, setShowAiAdvisor] = useState<boolean>(false);
   const [showAuthPayment, setShowAuthPayment] = useState<boolean>(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authOrders, setAuthOrders] = useState<OrderRecord[]>([]);
+  const TRIAL_LIMIT = 2;
+  const [trialCount, setTrialCount] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0;
+    const saved = parseInt(window.localStorage.getItem('lec_pro_trial_count') || '0', 10);
+    return Number.isFinite(saved) && saved >= 0 ? saved : 0;
+  });
   const [showMobileDrawer, setShowMobileDrawer] = useState<boolean>(false);
 
   // Once installed (or on smartphones), Smart Mode always forces fullscreen native-like layout
@@ -311,6 +317,30 @@ export default function App() {
     };
   }, [Boolean(activeSource), applyDeltaSeconds]);
 
+  const consumeTrialOrRequireMembership = useCallback((): boolean => {
+    if (authUser?.membership_status === 'active') {
+      return true;
+    }
+    if (trialCount >= TRIAL_LIMIT) {
+      sounds.playTap();
+      showToast('무료 체험 2회가 완료되었습니다. 회원가입(가입비 1만원) 후 계속 이용해 주세요!', 'warning');
+      setShowAuthPayment(true);
+      return false;
+    }
+    const nextCount = trialCount + 1;
+    setTrialCount(nextCount);
+    try {
+      window.localStorage.setItem('lec_pro_trial_count', String(nextCount));
+    } catch {
+      // ignore storage errors
+    }
+    showToast(
+      `🎁 무료 체험 ${nextCount}/${TRIAL_LIMIT}회 시작! (체험 후 회원가입·원화결제 시 무제한)`,
+      'info'
+    );
+    return true;
+  }, [authUser, trialCount, showToast]);
+
   // Exclusive 1-active-only source toggle
   const handleToggleSource = useCallback(
     (id: string) => {
@@ -318,6 +348,9 @@ export default function App() {
       if (!target) return;
 
       const willTurnOn = !target.active;
+      if (willTurnOn && !consumeTrialOrRequireMembership()) {
+        return;
+      }
       sounds.playToggle(willTurnOn);
 
       if (willTurnOn) {
@@ -342,7 +375,7 @@ export default function App() {
         );
       }
     },
-    [ensureNotificationPermission]
+    [ensureNotificationPermission, consumeTrialOrRequireMembership]
   );
 
   const handleStopSource = useCallback((id: string) => {
@@ -437,6 +470,9 @@ export default function App() {
             sourcesRef.current[0];
 
           if (candidate) {
+            if (!consumeTrialOrRequireMembership()) {
+              return;
+            }
             sounds.playToggle(true);
             ensureNotificationPermission();
             setLastCandidateId(candidate.id);
@@ -461,7 +497,7 @@ export default function App() {
         showToast('↺ 모든 타이머가 초기 설정 시간으로 리셋되었습니다.', 'info');
       }
     },
-    [activeSource, lastCandidateId, ensureNotificationPermission, showToast]
+    [activeSource, lastCandidateId, consumeTrialOrRequireMembership, ensureNotificationPermission, showToast]
   );
 
   // Connect Media Session action handlers to live timer controls
@@ -837,6 +873,27 @@ export default function App() {
                 onOpenGuide={() => setShowInstallGuide(true)}
                 variant="banner"
               />
+            )}
+
+            {/* 3b. Free Trial / Membership Banner (PIN-free Sign-up & 2 Free Trials) */}
+            {authUser?.membership_status !== 'active' && (
+              <button
+                type="button"
+                onClick={() => {
+                  sounds.playTap();
+                  setShowAuthPayment(true);
+                }}
+                className="mx-3 mt-1.5 mb-0.5 px-3 py-2 rounded-xl bg-gradient-to-r from-blue-600/25 via-cyan-500/20 to-blue-600/25 border border-cyan-400/40 flex items-center justify-between gap-2 text-left hover:brightness-110 transition cursor-pointer shrink-0"
+              >
+                <span className="text-[11px] font-bold text-cyan-100 truncate">
+                  {trialCount < TRIAL_LIMIT
+                    ? `🎁 무료 체험 ${TRIAL_LIMIT - trialCount}/${TRIAL_LIMIT}회 남음 • PIN 없이 바로 체험 가능`
+                    : '🔒 무료 체험 2회 완료 • 회원가입(1만원) 후 계속 이용'}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-blue-500/35 border border-blue-300/50 text-[10px] font-extrabold text-white shrink-0">
+                  회원가입 · 결제
+                </span>
+              </button>
             )}
 
             {/* 4. Main Content Area + Mobile On-Demand Drawer */}
